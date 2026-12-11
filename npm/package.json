@@ -1,0 +1,31 @@
+{
+  "name": "@acexy/mysql-mcp",
+  "version": "0.1.0",
+  "description": "Local read-only MySQL MCP server with proxy and SSH routing",
+  "license": "Apache-2.0",
+  "bin": {
+    "mysql-mcp": "./bin.cjs"
+  },
+  "files": [
+    "bin.cjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ai-acexy/mcp-mysql.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "optionalDependencies": {
+    "@acexy/mysql-mcp-darwin-arm64": "0.1.0",
+    "@acexy/mysql-mcp-darwin-x64": "0.1.0",
+    "@acexy/mysql-mcp-linux-arm64": "0.1.0",
+    "@acexy/mysql-mcp-linux-x64": "0.1.0"
+  }
+}
