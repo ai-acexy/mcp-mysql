@@ -43,12 +43,18 @@ jobs:
             npm publish "$archive" --access public --ignore-scripts --registry=https://registry.npmjs.org/ </dev/null
             spec=$(tar -xOzf "$archive" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
             expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
-            for attempt in {1..6}; do
-              actual=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org/ || true)
+            # npm 在公开新版本前扫描制品。只重试读取，不重复发布。
+            for attempt in {1..48}; do
+              actual=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org/ --fetch-retries=0 </dev/null || true)
               if [[ -n "$actual" ]]; then break; fi
-              sleep 10
+              echo "Waiting for $spec to become available ($attempt/48)"
+              sleep 25
             done
-            [[ "$actual" == "$expected" ]] || exit 1
+            if [[ -z "$actual" ]]; then
+              echo "::error::$spec is still unavailable. Check npm before resuming."
+              exit 1
+            fi
+            [[ "$actual" == "$expected" ]] || { echo "::error::Integrity mismatch for $spec"; exit 1; }
           done < dist/SHA256SUMS
       - name: Verify public launcher
         run: |
