@@ -27,7 +27,11 @@ import (
 type Dial func(context.Context, string, string) (net.Conn, error)
 
 func New(p config.Profile) (Dial, error) {
-	d := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	timeout := p.ConnectTimeout
+	if timeout == 0 {
+		timeout = 8 * time.Second
+	}
+	d := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	next := Dial(d.DialContext)
 	if p.Proxy != nil {
 		var password string

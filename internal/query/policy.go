@@ -18,9 +18,8 @@ func word(c byte) bool {
 	return c > 127 || c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
-// Check is a conservative interface policy, not an authorization boundary.
-// MySQL account grants and a server-enforced read-only transaction are required.
-func Check(sql, modes string) error {
+// 词法预检只约束输入形式，语义授权由语法树负责。
+func preflight(sql, modes string) error {
 	if len(sql) == 0 || len(sql) > 64<<10 || !utf8.ValidString(sql) || strings.ContainsRune(sql, 0) {
 		return errors.New("SQL must be nonempty UTF-8 of at most 64 KiB without NUL bytes")
 	}
@@ -42,7 +41,7 @@ func Check(sql, modes string) error {
 			continue
 		}
 		if c == '#' || c == '-' && i+2 < len(sql) && sql[i+1] == '-' && (sql[i+2] <= 32 || sql[i+2] == 127) {
-			for i < len(sql) && sql[i] != '\n' && sql[i] != '\r' {
+			for i < len(sql) && sql[i] != '\n' {
 				i++
 			}
 			continue
@@ -130,8 +129,10 @@ func Check(sql, modes string) error {
 	}
 	for i, t := range toks {
 		switch t.text {
-		case "INTO":
-			return errors.New("SELECT INTO is not supported")
+		case "REFERENCES":
+			return errors.New("foreign key definitions are not supported")
+		case "OUTFILE", "DUMPFILE", "@":
+			return errors.New("file and session operations are not supported")
 		case "FOR":
 			if i+1 < len(toks) && (toks[i+1].text == "UPDATE" || toks[i+1].text == "SHARE") {
 				return errors.New("locking reads are not supported")
@@ -146,53 +147,5 @@ func Check(sql, modes string) error {
 			}
 		}
 	}
-	queryVerb := func(ts []token) bool {
-		if len(ts) == 0 {
-			return false
-		}
-		if ts[0].text == "SELECT" {
-			return true
-		}
-		if ts[0].text != "WITH" {
-			return false
-		}
-		for _, t := range ts[1:] {
-			if t.depth != 0 {
-				continue
-			}
-			switch t.text {
-			case "SELECT":
-				return true
-			case "UPDATE", "INSERT", "DELETE", "REPLACE":
-				return false
-			}
-		}
-		return false
-	}
-	if queryVerb(toks) {
-		return nil
-	}
-	switch toks[0].text {
-	case "SHOW", "DESCRIBE", "DESC":
-		if len(toks) > 1 {
-			return nil
-		}
-	case "EXPLAIN":
-		next := 1
-		if len(toks) > 1 && toks[1].text == "FORMAT" {
-			if len(toks) < 5 || toks[2].text != "=" {
-				return errors.New("invalid EXPLAIN FORMAT")
-			}
-			switch toks[3].text {
-			case "JSON", "TREE", "TRADITIONAL":
-				next = 4
-			default:
-				return errors.New("unsupported EXPLAIN format")
-			}
-		}
-		if queryVerb(toks[next:]) {
-			return nil
-		}
-	}
-	return errors.New("supported statements: SELECT, SELECT CTE, SHOW, DESCRIBE, EXPLAIN SELECT")
+	return nil
 }

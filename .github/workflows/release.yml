@@ -1,0 +1,67 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+jobs:
+  checks:
+    uses: ./.github/workflows/package-check.yml
+  publish:
+    needs: checks
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify tag and release archives
+        run: |
+          node scripts/pack.mjs
+          node scripts/smoke-npx.mjs --real
+          node scripts/check-release.mjs "$GITHUB_REF_NAME"
+          sha256sum --check dist/SHA256SUMS
+      - name: Publish native packages before the launcher
+        shell: bash
+        run: |
+          while read -r digest archive; do
+            echo "$digest  $archive" | sha256sum --check -
+            npm publish "$archive" --access public --ignore-scripts --registry=https://registry.npmjs.org/ </dev/null
+            spec=$(tar -xOzf "$archive" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
+            expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+            for attempt in {1..6}; do
+              actual=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org/ || true)
+              if [[ -n "$actual" ]]; then break; fi
+              sleep 10
+            done
+            [[ "$actual" == "$expected" ]] || exit 1
+          done < dist/SHA256SUMS
+      - name: Verify public launcher
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          cd "$RUNNER_TEMP"
+          test "$(npx -y "@acexy/mysql-mcp@$version" --version)" = "mysql-mcp $version"
+  release:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

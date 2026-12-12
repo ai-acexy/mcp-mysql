@@ -1,71 +1,109 @@
-# mcp-mysql
-MCP for MySQL.
+<h1 align="center">MySQL MCP Server</h1>
 
-A local, read-only MySQL MCP server with per-profile connection routing.
-The core is a Go executable. The npm package is a small launcher, not a database client written in JavaScript.
+<p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a></p>
 
-Status: unpublished starter. Do not use with production credentials until the
-connection and SQL test matrix in RELEASE.md passes for your environment.
+Connect your AI assistant to **multiple MySQL instances through one MCP server**. Give it read-only access to production, allow updates in development and reach private databases through a proxy and SSH.
 
-## Proposed use after publication
+## Key features
 
-    npx -y @acexy/mysql-mcp@0.1.0 --version
-    npx -y @acexy/mysql-mcp@0.1.0 --config /absolute/path/to/mysql-mcp.json
+- **1–32 profiles per server** — Each enabled profile appears as a separate tool, such as `mysql_dev_execute`, `mysql_test_execute` or `mysql_prod_execute`.
+- **Multiple databases per profile** — A profile can list `orders,users,payment` and join tables across these databases on the same MySQL instance.
+- **Database isolation** — The server checks database references in joins, subqueries, CTEs and unions, even when the MySQL account has broader grants.
+- **Read-only by default** — Set SELECT, INSERT, UPDATE, DELETE and DDL permissions independently for each profile.
+- **Proxy and SSH chaining** — Use SOCKS5, HTTP CONNECT or HTTPS CONNECT directly or to reach an SSH jump host. Failed routes never fall back to a direct connection.
+- **Two transports** — Run over stdio or expose selected tools on a local Streamable HTTP endpoint with bearer authentication.
+- **Per-connection limits** — Each pool defaults to 4 connections, a 15-second query timeout and up to 500 rows per result.
 
-MCP clients should run the second command through stdio, not through an HTTP endpoint.
-Use a dedicated MySQL account granted only the tables or views the model may read.
-A separate account per profile is recommended. The configured passwords come from
-environment variables; no credentials should be put in this repository.
+## Requirements
 
-Goals for 0.1:
-- local stdio with pre-configured target aliases and independent pools;
-- direct, SOCKS5 / HTTP CONNECT, SSH, and proxy to SSH;
-- a single original MySQL statement, bound values, finite time and output;
-- verified MySQL TLS by default and verified SSH host keys;
-- no public HTTP listener, no write/admin tool, no shell execution from SQL.
+- macOS or Linux (x64 or ARM64), or Windows x64. On Windows, use a key file for SSH. Native Windows SSH Agent named pipes are currently unsupported.
+- MySQL 8.x with `utf8mb4`, InnoDB base tables and a dedicated account with the minimum required privileges.
 
-See RELEASE.md for npm layout, dry-run checks, and acceptance criteria.
+## Quick start
 
-## Configuration
+Install Node.js 20 or later and keep npm optional dependencies enabled. Choose the configuration for your client below. It starts the server with `npx -y @acexy/mysql-mcp`.
 
-Copy `config.example.json` to a file you control. Remove example profiles you
-are not using. Set each configured `passwordEnv` in the MCP client environment.
-Use a configuration path the client can access. Do not put live values in sample
-configurations, commit them, pass them on the command line, or expose this MCP
-process to untrusted clients.
+Both examples connect to `shop_dev` at `127.0.0.1:3306`. Replace the database and account. For remote connections, remove `MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS` to keep TLS verification enabled.
 
-| Route | Profile fields | Path |
-| --- | --- | --- |
-| Direct | neither `proxy` nor `ssh` | MCP → MySQL |
-| Proxy | `proxy` only | MCP → proxy → MySQL |
-| SSH | `ssh` only | MCP → SSH jump → MySQL |
-| Proxy then SSH | both | MCP → proxy → SSH jump → MySQL |
+### Codex
 
-Proxy types: `socks5`, `http-connect`, `https-connect`. No implicit fallback
-and no automatic use of system proxy settings. For SOCKS5 authentication, the
-proxy leg does not itself provide encryption: use a trusted local proxy or a
-protected link. Authenticated HTTP CONNECT requires `https-connect`. SSH
-accepts `agent: true` or an explicit `keyFile`; it does not auto-load
-`~/.ssh/config`. Verify the jump host with a trusted `knownHosts` file.
-SSH does not replace MySQL TLS: MySQL TLS verifies against system roots or the
-configured `caFile`; `tlsServerName` overrides the expected certificate
-hostname only when explicitly needed. TLS off is allowed only for direct
-numeric loopback. Relative file paths are relative to the config.
+Add this to `config.toml`. This example stores the test password directly in a private local file. For a shared configuration, remove the password line and set `env_vars = ["MCP_MYSQL_DEV_PASSWORD"]` under `[mcp_servers.mysql]` to forward the value from the parent process.
 
-The `mysql_profiles` tool lists aliases. `mysql_query` takes `profile`, `sql`
-and optional `params` (a list of strings for positional placeholders). One
-statement only. It does not rewrite SQL text; the policy is conservative and
-does not implement the mysql client command language. `DELIMITER`, `\G`,
-version-executable comments and optimizer hints are not supported in this
-prototype. Supported examples: `SHOW TABLE STATUS`, `SELECT`, `SELECT` CTEs,
-`DESCRIBE` and `EXPLAIN FORMAT=JSON SELECT ...`. Rows are arrays so duplicate
-column names are retained; integer values and DECIMAL text preserve precision.
-Query context is limited to 15 seconds and output is capped at 500 rows and
-approximately 512 KiB of encoded rows.
+```toml
+[mcp_servers.mysql]
+command = "npx"
+args = ["-y", "@acexy/mysql-mcp"]
 
-Application checks are not authorization. Use least-privilege MySQL grants
-and expose model-approved columns through views when appropriate. The account
-must not have write, routine execution, FILE, PROCESS or administration grants.
-A read-only transaction is defense in depth, not a substitute for grants.
-Run `--config /path/to/config.json --check local` to diagnose the connection
-without starting the stdio session.
+[mcp_servers.mysql.env]
+MCP_MYSQL_PROFILES = "dev"
+MCP_MYSQL_DEV_HOST = "127.0.0.1"
+MCP_MYSQL_DEV_DATABASE = "shop_dev"
+MCP_MYSQL_DEV_USER = "shop_reader"
+MCP_MYSQL_DEV_PASSWORD = "YOUR_DEV_PASSWORD"
+MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS = "true"
+```
+
+### Claude Desktop and other JSON clients
+
+Merge this entry into `mcpServers`. Supply the password privately and keep real credentials out of version control.
+
+```json
+{
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": ["-y", "@acexy/mysql-mcp"],
+      "env": {
+        "MCP_MYSQL_PROFILES": "dev",
+        "MCP_MYSQL_DEV_HOST": "127.0.0.1",
+        "MCP_MYSQL_DEV_DATABASE": "shop_dev",
+        "MCP_MYSQL_DEV_USER": "shop_reader",
+        "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD",
+        "MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS": "true"
+      }
+    }
+  }
+}
+```
+
+### Verify the connection
+
+Restart the client and ask your assistant to try the new tool.
+
+> Use `mysql_dev_execute` to check the current database and list its tables.
+
+You should see `shop_dev` and its tables.
+
+### Add more connections
+
+Set `MCP_MYSQL_PROFILES` to a comma-separated list such as `dev,test,prod,reports`. Supply connection settings for each alias using its own prefix, such as `MCP_MYSQL_TEST_`. See the [multi-profile example](asserts/configuration.md#multiple-connections-and-databases). All profiles start read-only. Review the [write requirements](asserts/configuration.md#sql-permissions) before enabling changes.
+
+## Documentation
+
+[Open the full configuration guide](asserts/configuration.md)
+
+- [Multiple connections and cross-database joins](asserts/configuration.md#multiple-connections-and-databases)
+- [Write permissions and DDL requirements](asserts/configuration.md#sql-permissions)
+- [Proxy and SSH tunnel setup](asserts/configuration.md#proxy-and-ssh)
+- [Streamable HTTP and authentication](asserts/configuration.md#streamable-http)
+- [Environment variables and defaults](asserts/configuration.md#environment-variables)
+- [SQL and results](asserts/configuration.md#sql-and-results)
+- [JSON compatibility mode](asserts/configuration.md#json-compatibility-mode)
+- [Troubleshooting](asserts/configuration.md#troubleshooting)
+
+## MCP tools
+
+Each `mysql_{profile}_execute` tool accepts one SQL statement and optional positional string parameters. The tool name selects the connection.
+
+```json
+{
+  "sql": "SELECT DATABASE() AS current_db, ? AS message",
+  "params": ["hello"]
+}
+```
+
+The server binds values to `?` placeholders. See [supported SQL and results](asserts/configuration.md#sql-and-results) for examples. The [legacy JSON configuration](asserts/configuration.md#json-compatibility-mode) retains `mysql_profiles` and `mysql_query`.
+
+## License
+
+[Apache License 2.0](LICENSE)

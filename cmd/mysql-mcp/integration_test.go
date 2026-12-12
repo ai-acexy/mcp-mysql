@@ -1,0 +1,170 @@
+//go:build integration
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"net"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"github.com/go-sql-driver/mysql"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// 只在明确指定的本机测试实例创建随机命名的库和账号，不接触已有业务表。
+func TestLocalMySQL(t *testing.T) {
+	port := os.Getenv("MYSQL_TEST_PORT")
+	user := os.Getenv("MYSQL_TEST_USER")
+	password := os.Getenv("MYSQL_TEST_PASSWORD")
+	if port == "" || user == "" || password == "" {
+		t.Skip("local integration settings missing")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cfg := mysql.NewConfig()
+	cfg.User, cfg.Passwd, cfg.Net, cfg.Addr = user, password, "tcp", net.JoinHostPort("127.0.0.1", port)
+	cfg.Timeout = 4 * time.Second
+	cfg.ReadTimeout = 6 * time.Second
+	cfg.WriteTimeout = 6 * time.Second
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		t.Fatal("invalid test connector")
+	}
+	admin := sql.OpenDB(connector)
+	t.Cleanup(func() { admin.Close() })
+	var version string
+	if err := admin.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+		t.Fatal(databaseError("connect", err))
+	}
+	t.Log("MySQL", version)
+	if !strings.HasPrefix(version, "8.") {
+		t.Fatal("unsupported MySQL version")
+	}
+	id := "mcp" + strings.ToLower(rand.Text()[:16])
+	a, b := id+"a", id+"b"
+	setup := func(action, stmt string) {
+		t.Helper()
+		if _, err := admin.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(databaseError(action, err))
+		}
+	}
+	cleanup := func(stmt string) {
+		t.Cleanup(func() {
+			c, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			if _, err := admin.ExecContext(c, stmt); err != nil {
+				t.Error("cleanup", stmt, databaseError("remove fixture", err))
+				return
+			}
+			t.Log("fixture removed", strings.Fields(stmt)[1])
+		})
+	}
+	for _, name := range []string{a, b} {
+		setup("create database", "CREATE DATABASE "+name+" CHARACTER SET utf8mb4")
+		cleanup("DROP DATABASE " + name)
+		setup("create table", "CREATE TABLE "+name+".items (id INT PRIMARY KEY, label VARCHAR(160)) ENGINE=InnoDB")
+		setup("seed", "INSERT INTO "+name+".items VALUES (1,'"+name+"')")
+	}
+	account := "'" + id + "'@'%'"
+	secret := "Aa9!" + rand.Text()
+	setup("create reader", "CREATE USER "+account+" IDENTIFIED BY '"+secret+"'")
+	cleanup("DROP USER " + account)
+	setup("grant reader", "GRANT SELECT ON "+a+".* TO "+account)
+	t.Setenv("MYSQL_TEST_READER_SECRET", secret)
+	p := config.Profile{Address: cfg.Addr, User: user, PasswordEnv: "MYSQL_TEST_PASSWORD", LocalWithoutTLS: true, Database: a, Databases: []string{a}, Allow: config.Permissions{Select: true}, MaxOpen: 2, MaxRows: 500, MaxBytes: 524288, ConnectTimeout: 4 * time.Second, QueryTimeout: 6 * time.Second}
+	both := p
+	both.Databases = []string{a, b}
+	both.Database = b
+	both.Allow = config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}
+	reader := both
+	reader.User, reader.PasswordEnv, reader.Database = id, "MYSQL_TEST_READER_SECRET", a
+	profiles := map[string]config.Profile{"single": p, "both": both, "reader": reader}
+	pools := map[string]*sql.DB{}
+	for name, profile := range profiles {
+		db, err := pool(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pools[name] = db
+		t.Cleanup(func() { db.Close() })
+	}
+	var label string
+	if err := pools["single"].QueryRowContext(ctx, "SELECT label FROM "+b+".items").Scan(&label); err != nil || label != b {
+		t.Fatal("wide-account control failed")
+	}
+	t.Log("direct access to second database confirmed")
+	server := newServer(config.Config{Environment: true, Profiles: profiles}, pools, []string{"single", "both", "reader"})
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "integration", Version: "1"}, nil)
+	cs, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	call := func(name, sql string, deny bool, params ...string) string {
+		t.Helper()
+		args := map[string]any{"sql": sql}
+		if len(params) > 0 {
+			args["params"] = params
+		}
+		out, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "mysql_" + name + "_execute", Arguments: args})
+		if err != nil || len(out.Content) == 0 {
+			t.Fatal("MCP call failed", name)
+		}
+		text := out.Content[0].(*mcp.TextContent).Text
+		if out.IsError != deny {
+			if out.IsError {
+				t.Fatalf("%s rejected: %.140s", name, text)
+			}
+			t.Fatal("unexpected success", name)
+		}
+		return text
+	}
+	expect := func(name, sql, want string, params ...string) {
+		t.Helper()
+		var r result
+		if err := json.Unmarshal([]byte(call(name, sql, false, params...)), &r); err != nil || len(r.Rows) != 1 || len(r.Rows[0]) == 0 || r.Rows[0][0] != want {
+			t.Fatal("unexpected result", name)
+		}
+	}
+	expect("single", "SELECT label FROM items", a)
+	expect("both", "SELECT label FROM items", b)
+	expect("both", "SELECT x.label FROM "+a+".items x JOIN "+b+".items y ON x.id=y.id", a)
+	expect("reader", "SELECT label FROM items", a)
+	call("reader", "SELECT label FROM "+b+".items", true)
+	for _, statement := range []string{
+		"SELECT * FROM " + b + ".items",
+		"SELECT * FROM items WHERE id IN (SELECT id FROM " + b + ".items)",
+		"WITH c AS (SELECT * FROM " + b + ".items) SELECT * FROM c",
+		"SELECT * FROM items UNION SELECT * FROM " + b + ".items",
+		"SELECT 1; SELECT 2", "DELETE FROM items", "DROP TABLE items",
+	} {
+		if !strings.Contains(call("single", statement, true), "query policy") {
+			t.Fatal("expected policy rejection")
+		}
+	}
+	t.Log("default database, JOIN, isolation, read-only and reader checks passed")
+	value := "中文 O'Reilly; -- ? \\ 💡"
+	expect("single", "SELECT ?", value, value)
+	call("both", "CREATE TABLE scratch (id INT PRIMARY KEY, label VARCHAR(160)) ENGINE=InnoDB", false)
+	call("both", "INSERT INTO scratch VALUES (?,?)", false, "1", value)
+	expect("both", "SELECT label FROM scratch WHERE id=?", value, "1")
+	call("both", "UPDATE scratch SET label=? WHERE id=?", false, "updated", "1")
+	expect("both", "SELECT label FROM scratch", "updated")
+	call("both", "DELETE FROM scratch WHERE id=?", false, "1")
+	expect("both", "SELECT COUNT(*) FROM scratch", "0")
+	call("both", "DROP TABLE scratch", false)
+	t.Log("bound special characters, CRUD and DDL passed")
+}

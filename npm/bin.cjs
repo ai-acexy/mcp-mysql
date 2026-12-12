@@ -5,17 +5,17 @@ const { constants } = require('node:os');
 const path = require('node:path');
 const pkg = require('./package.json');
 const target = process.platform + '-' + process.arch;
-const platforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'];
+const platforms = Object.keys(pkg.optionalDependencies).map(name => name.slice((pkg.name + '-').length));
 if (!platforms.includes(target)) {
   console.error('mysql-mcp: unsupported platform ' + target + '; supported: ' + platforms.join(', '));
   process.exit(1);
 }
-const platformPkg = '@acexy/mysql-mcp-' + target;
+const platformPkg = pkg.name + '-' + target;
 let binary;
 try {
   const manifest = require.resolve(platformPkg + '/package.json');
   if (require(manifest).version !== pkg.version) throw new Error('platform package version mismatch');
-  binary = path.join(path.dirname(manifest), 'bin', 'mysql-mcp');
+  binary = path.join(path.dirname(manifest), 'bin', process.platform === 'win32' ? 'mysql-mcp.exe' : 'mysql-mcp');
 } catch (error) {
   console.error('mysql-mcp: cannot load ' + platformPkg + '@' + pkg.version +
     '; make sure npm is not omitting optional dependencies (' + error.message + ')');

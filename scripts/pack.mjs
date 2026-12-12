@@ -2,10 +2,15 @@ import { chmod, cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { npmCommand } from './npm-command.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const flag = process.argv[2];
 if (flag && flag !== '--only-wrapper') throw new Error('Usage: node scripts/pack.mjs [--only-wrapper]');
 const wrapper = JSON.parse(await readFile(join(root, 'npm/package.json'), 'utf8'));
+// 只在 npm 副本中展开相对链接，保留仓库内的本地导航。
+const base = wrapper.homepage.split('#')[0] + '/blob/main/';
+const readme = (await readFile(join(root, 'README.md'), 'utf8'))
+  .replace(/(href="|\]\()(?=README_zh\.md|asserts\/|LICENSE\))/g, '$1' + base);
 const dest = join(root, 'dist');
 const npmRoot = join(dest, 'packages');
 await mkdir(npmRoot, { recursive: true });
@@ -16,7 +21,7 @@ function run(command, args, options = {}) {
 }
 async function common(out) {
   await mkdir(out, { recursive: true });
-  await cp(join(root, 'README.md'), join(out, 'README.md'));
+  await writeFile(join(out, 'README.md'), readme);
   await cp(join(root, 'LICENSE'), join(out, 'LICENSE'));
 }
 if (!flag) {
@@ -26,20 +31,22 @@ if (!flag) {
     if (version !== wrapper.version) throw new Error('version drift: ' + name);
     const [os, cpu] = target.split('-');
     const out = join(npmRoot, target);
-    const bin = join(out, 'bin/mysql-mcp');
+    const executable = os === 'win32' ? 'bin/mysql-mcp.exe' : 'bin/mysql-mcp';
+    const bin = join(out, executable);
     await common(out);
     await mkdir(dirname(bin), { recursive: true });
     run('go', ['build', '-mod=readonly', '-trimpath', '-ldflags', '-s -w -X main.version=' + version,
       '-o', bin, './cmd/mysql-mcp'], {
-      cwd: root, env: { ...process.env, GOOS: os, GOARCH: cpu === 'x64' ? 'amd64' : cpu, CGO_ENABLED: '0' }
+      cwd: root, env: { ...process.env, GOOS: os === 'win32' ? 'windows' : os, GOARCH: cpu === 'x64' ? 'amd64' : cpu, CGO_ENABLED: '0' }
     });
     await chmod(bin, 0o755);
     await writeFile(join(out, 'package.json'), JSON.stringify({
       name, version, os: [os], cpu: [cpu], description: 'mysql-mcp native binary for ' + target,
-      license: wrapper.license, files: ['bin/mysql-mcp', 'LICENSE', 'README.md'],
+      license: wrapper.license, files: [executable, 'LICENSE', 'README.md'],
+      author: wrapper.author, homepage: wrapper.homepage, bugs: wrapper.bugs,
       repository: wrapper.repository, publishConfig: wrapper.publishConfig
     }, null, 2) + '\n');
-    run('npm', ['pack', '--ignore-scripts', '--pack-destination', dest], { cwd: out });
+    run(...npmCommand('npm', ['pack', '--ignore-scripts', '--pack-destination', dest]), { cwd: out });
   }
 }
 const npm = join(npmRoot, 'wrapper');
@@ -47,4 +54,4 @@ await common(npm);
 await cp(join(root, 'npm/bin.cjs'), join(npm, 'bin.cjs'));
 await chmod(join(npm, 'bin.cjs'), 0o755);
 await writeFile(join(npm, 'package.json'), JSON.stringify(wrapper, null, 2) + '\n');
-run('npm', ['pack', '--ignore-scripts', '--pack-destination', dest], { cwd: npm });
+run(...npmCommand('npm', ['pack', '--ignore-scripts', '--pack-destination', dest]), { cwd: npm });

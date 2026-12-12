@@ -11,22 +11,31 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Config struct {
-	Profiles map[string]Profile `json:"profiles"`
+	Environment bool               `json:"-"`
+	HTTP        *HTTP              `json:"-"`
+	LogLevel    string             `json:"-"`
+	Profiles    map[string]Profile `json:"profiles"`
 }
 
 type Profile struct {
-	Address         string `json:"address"`
-	Database        string `json:"database"`
-	User            string `json:"user"`
-	PasswordEnv     string `json:"passwordEnv"`
-	CAFile          string `json:"caFile,omitempty"`
-	TLSServerName   string `json:"tlsServerName,omitempty"`
-	LocalWithoutTLS bool   `json:"localWithoutTLS,omitempty"`
-	Proxy           *Proxy `json:"proxy,omitempty"`
-	SSH             *SSH   `json:"ssh,omitempty"`
+	Databases                    []string      `json:"-"`
+	Description                  string        `json:"-"`
+	Allow                        Permissions   `json:"-"`
+	ConnectTimeout, QueryTimeout time.Duration `json:"-"`
+	MaxRows, MaxOpen, MaxBytes   int           `json:"-"`
+	Address                      string        `json:"address"`
+	Database                     string        `json:"database"`
+	User                         string        `json:"user"`
+	PasswordEnv                  string        `json:"passwordEnv"`
+	CAFile                       string        `json:"caFile,omitempty"`
+	TLSServerName                string        `json:"tlsServerName,omitempty"`
+	LocalWithoutTLS              bool          `json:"localWithoutTLS,omitempty"`
+	Proxy                        *Proxy        `json:"proxy,omitempty"`
+	SSH                          *SSH          `json:"ssh,omitempty"`
 }
 
 type Proxy struct {
@@ -85,7 +94,10 @@ func Load(path string) (Config, error) {
 	if len(out.Profiles) == 0 || len(out.Profiles) > 32 {
 		return Config{}, errors.New("set 1–32 database profiles")
 	}
-	dir := filepath.Dir(path)
+	return validate(out, filepath.Dir(path))
+}
+
+func validate(out Config, dir string) (Config, error) {
 	resolve := func(s string) string {
 		if s == "" || filepath.IsAbs(s) {
 			return s
@@ -93,6 +105,17 @@ func Load(path string) (Config, error) {
 		return filepath.Join(dir, s)
 	}
 	for name, p := range out.Profiles {
+		if !out.Environment {
+			p.Databases = []string{p.Database}
+			p.Allow.Select = true
+			p.ConnectTimeout, p.QueryTimeout = 8*time.Second, 15*time.Second
+			p.MaxRows, p.MaxOpen, p.MaxBytes = 500, 4, 512<<10
+		}
+		for _, db := range p.Databases {
+			if !validDatabase(db) {
+				return Config{}, fmt.Errorf("profile %s: invalid database", name)
+			}
+		}
 		if !identifier.MatchString(name) {
 			return Config{}, errors.New("invalid profile name")
 		}
@@ -100,8 +123,8 @@ func Load(path string) (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("profile %s database address: %w", name, err)
 		}
-		if p.Database == "" || p.User == "" || strings.EqualFold(p.User, "root") || p.PasswordEnv == "" {
-			return Config{}, fmt.Errorf("profile %s needs database, non-root user, passwordEnv", name)
+		if p.Database == "" || p.User == "" || p.PasswordEnv == "" {
+			return Config{}, fmt.Errorf("profile %s needs database, user, passwordEnv", name)
 		}
 		if p.LocalWithoutTLS {
 			ip := net.ParseIP(host)
