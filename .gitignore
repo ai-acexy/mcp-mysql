@@ -160,3 +160,4 @@ vite.config.ts.timestamp-*
 /.npm-cache/
 /mysql-mcp
 /config.json
+docs
