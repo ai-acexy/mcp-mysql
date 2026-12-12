@@ -4,10 +4,30 @@
 
 **一个 MCP 服务，连接多个 MySQL 实例。** 让 AI 只读生产库、按需修改开发库，还能通过代理和 SSH 跳板访问内网数据库。
 
-## 核心功能
+[在 npm 查看](https://www.npmjs.com/package/@acexy/mysql-mcp) · [让 AI 配置](#让-ai-配置) · [手动配置](#快速开始) · [完整配置指南](asserts/configuration.zh-CN.md)
 
-- **每个服务支持 1–32 份连接配置** — 每份启用的配置对应一个独立工具，例如 `mysql_dev_execute`、`mysql_test_execute`、`mysql_prod_execute`。
-- **每个连接可授权多个库** — 例如配置 `orders,users,payment`，即可在同一 MySQL 实例内联查订单、用户和支付数据。
+## 让 AI 配置
+
+把下面这段话复制给你的 AI 助手。它会根据当前客户端生成配置，并告诉你在哪里填写密码。请勿在聊天中发送密码或私钥。
+
+```text
+请阅读 https://raw.githubusercontent.com/ai-acexy/mcp-mysql/main/asserts/agent-setup.md
+为我当前使用的 AI 客户端配置 MySQL MCP。优先使用项目级配置，保留已有服务。
+默认只读，缺少连接信息时先问我。配置完成后，列出可用工具和各自能访问的数据库。
+```
+
+如果助手无法打开链接，请将[英文配置提示词](asserts/agent-setup.md)全文复制给它。
+
+## 一个服务如何管理多个连接
+
+每个服务可以配置 **1–32 个连接**。下表展示了同一个服务中的三种访问方式。
+
+| 连接 | AI 可用的工具 | 授权数据库 | 示例权限 |
+| --- | --- | --- | --- |
+| 开发 | `mysql_dev_execute` | `shop_dev` | 查询、新增、修改 |
+| 生产 | `mysql_prod_execute` | `shop` | 只读 |
+| 报表 | `mysql_reports_execute` | `orders,users` | 只读，可跨库联查 |
+
 - **库级访问控制** — 即使账号拥有更多权限，服务端仍会检查 JOIN、子查询、CTE 和 UNION 中引用的库是否在当前工具的授权范围内。
 - **默认只读** — 查询、新增、修改、删除和 DDL 五项权限，按连接独立开关。
 - **代理与 SSH 串联** — 支持 SOCKS5、HTTP CONNECT、HTTPS CONNECT 和 SSH 隧道，也可以通过代理连接跳板机。链路失败不会回退直连。

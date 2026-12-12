@@ -4,10 +4,30 @@
 
 Connect your AI assistant to **multiple MySQL instances through one MCP server**. Give it read-only access to production, allow updates in development and reach private databases through a proxy and SSH.
 
-## Key features
+[View on npm](https://www.npmjs.com/package/@acexy/mysql-mcp) · [AI setup](#ask-your-ai-to-set-it-up) · [Manual setup](#quick-start) · [Configuration guide](asserts/configuration.md)
 
-- **1–32 profiles per server** — Each enabled profile appears as a separate tool, such as `mysql_dev_execute`, `mysql_test_execute` or `mysql_prod_execute`.
-- **Multiple databases per profile** — A profile can list `orders,users,payment` and join tables across these databases on the same MySQL instance.
+## Ask your AI to set it up
+
+Copy this request into your assistant. It will generate configuration for your client and explain where to supply credentials. Keep passwords and private keys out of chat.
+
+```text
+Read https://raw.githubusercontent.com/ai-acexy/mcp-mysql/main/asserts/agent-setup.md
+Configure MySQL MCP for the AI client I am using. Prefer project settings and preserve existing servers.
+Start with read-only access. Ask for missing connection details, then list the tools and databases each can access.
+```
+
+If your assistant cannot open links, paste the [full setup prompt](asserts/agent-setup.md) into the conversation.
+
+## One server, multiple connections
+
+Configure **1–32 profiles** per server. Here are three examples that can run together.
+
+| Profile | Tool available to the AI | Databases | Example permissions |
+| --- | --- | --- | --- |
+| Development | `mysql_dev_execute` | `shop_dev` | SELECT, INSERT, UPDATE |
+| Production | `mysql_prod_execute` | `shop` | Read-only |
+| Reporting | `mysql_reports_execute` | `orders,users` | Read-only with cross-database joins |
+
 - **Database isolation** — The server checks database references in joins, subqueries, CTEs and unions, even when the MySQL account has broader grants.
 - **Read-only by default** — Set SELECT, INSERT, UPDATE, DELETE and DDL permissions independently for each profile.
 - **Proxy and SSH chaining** — Use SOCKS5, HTTP CONNECT or HTTPS CONNECT directly or to reach an SSH jump host. Failed routes never fall back to a direct connection.
