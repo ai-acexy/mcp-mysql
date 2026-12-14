@@ -1,72 +1,34 @@
-name: Release
+name: GitHub Release
 on:
   push:
     tags: ['v*']
 permissions:
   contents: read
 concurrency:
-  group: npm-release
+  group: github-release
   cancel-in-progress: false
 jobs:
   checks:
     uses: ./.github/workflows/package-check.yml
-  publish:
-    needs: checks
-    runs-on: ubuntu-24.04
-    environment: npm
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Verify tag and release archives
-        run: |
-          node scripts/pack.mjs
-          node scripts/smoke-npx.mjs --real
-          node scripts/check-release.mjs "$GITHUB_REF_NAME"
-          sha256sum --check dist/SHA256SUMS
-      - name: Publish native packages before the launcher
-        shell: bash
-        run: |
-          while read -r digest archive; do
-            echo "$digest  $archive" | sha256sum --check -
-            npm publish "$archive" --access public --ignore-scripts --registry=https://registry.npmjs.org/ </dev/null
-            spec=$(tar -xOzf "$archive" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); p.name + "@" + p.version')
-            expected="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
-            # npm 在公开新版本前扫描制品。只重试读取，不重复发布。
-            for attempt in {1..48}; do
-              actual=$(npm view "$spec" dist.integrity --prefer-online --registry=https://registry.npmjs.org/ --fetch-retries=0 </dev/null || true)
-              if [[ -n "$actual" ]]; then break; fi
-              echo "Waiting for $spec to become available ($attempt/48)"
-              sleep 25
-            done
-            if [[ -z "$actual" ]]; then
-              echo "::error::$spec is still unavailable. Check npm before resuming."
-              exit 1
-            fi
-            [[ "$actual" == "$expected" ]] || { echo "::error::Integrity mismatch for $spec"; exit 1; }
-          done < dist/SHA256SUMS
-      - name: Verify public launcher
-        run: |
-          version=${GITHUB_REF_NAME#v}
-          cd "$RUNNER_TEMP"
-          test "$(npx -y "@acexy/mysql-mcp@$version" --version)" = "mysql-mcp $version"
   release:
-    needs: publish
+    needs: checks
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify tag and platform versions
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const {version, optionalDependencies} = require('./npm/package.json');
+          assert.match(version, /^\d+\.\d+\.\d+$/);
+          assert.equal(process.env.GITHUB_REF_NAME, 'v' + version);
+          assert.equal(Object.keys(optionalDependencies).length, 5);
+          for (const pinned of Object.values(optionalDependencies)) assert.equal(pinned, version);
+          NODE
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
