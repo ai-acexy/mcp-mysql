@@ -3,84 +3,81 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"strconv"
 
-	"github.com/ai-acexy/mcp-mysql/internal/query"
+	"github.com/go-sql-driver/mysql"
 )
 
-type executor interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-const objectSQL = `SELECT COUNT(*) FROM information_schema.TABLES
- WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ?
- AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'`
-
-// 触发器元数据可能对普通账号不可见，只接受可证明可见性的直接授权。
-const writeSQL = `SELECT
- EXISTS(SELECT 1 FROM (
- SELECT GRANTEE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER'
- UNION ALL SELECT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=?
- UNION ALL SELECT GRANTEE FROM information_schema.TABLE_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? AND TABLE_NAME=?
- ) grants_for_table WHERE GRANTEE=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))))
- AND NOT EXISTS(SELECT 1 FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=?)
- AND NOT EXISTS(SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS
- WHERE (CONSTRAINT_SCHEMA=? AND TABLE_NAME=?) OR (UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=?))`
-
-func verifyObjects(ctx context.Context, x executor, plan query.Plan) error {
-	denied := errors.New("PERMISSION_DENIED: cannot verify table access or side effects. Check metadata visibility, InnoDB and write restrictions.")
-	for _, t := range plan.Tables {
-		d, n := t.Database, t.Table
-		check := func() bool {
-			var count int
-			return x.QueryRowContext(ctx, objectSQL, d, n).Scan(&count) == nil && count == 1
-		}
-		if !check() {
-			return denied
-		}
-		if !plan.DDL {
-			// 标识符不能用值占位符。仅使用已核验的对象名，按 MySQL 标识符规则转义。
-			quote := func(v string) string { return "`" + strings.ReplaceAll(v, "`", "``") + "`" }
-			var one int
-			err := x.QueryRowContext(ctx, "SELECT 1 FROM "+quote(d)+"."+quote(n)+" LIMIT 0").Scan(&one)
-			if !errors.Is(err, sql.ErrNoRows) || !check() {
-				return denied
-			}
-		}
-		if plan.Write {
-			var safe bool
-			if err := x.QueryRowContext(ctx, writeSQL, d, d, n, d, n, d, n, d, n).Scan(&safe); err != nil || !safe {
-				return denied
-			}
+// 仅在物理连接第一次执行 SQL 时检查。工具禁止 USE、SET 以及修改会话的语句。
+func sessionMode(ctx context.Context, conn *sql.Conn, database string) (string, error) {
+	var mode string
+	var initialized bool
+	err := conn.Raw(func(c any) error {
+		session := c.(*sessionConn)
+		mode, initialized = session.mode, session.initialized
+		return nil
+	})
+	if err != nil || initialized {
+		return mode, err
+	}
+	var name, charset, connectionCharset, version string
+	var auto bool
+	const inspect = "SELECT @@SESSION.sql_mode,DATABASE(),@@character_set_client,@@character_set_connection,VERSION(),@@SESSION.autocommit"
+	err = conn.QueryRowContext(ctx, inspect).Scan(&mode, &name, &charset, &connectionCharset, &version, &auto)
+	if err != nil {
+		return "", databaseError("initialize session", err)
+	}
+	if err = sessionError(name == database, charset, connectionCharset, version); err != nil {
+		return "", err
+	}
+	if !auto {
+		if _, err = conn.ExecContext(ctx, "SET SESSION autocommit=1"); err != nil {
+			return "", databaseError("enable autocommit", err)
 		}
 	}
-	return nil
+	err = conn.Raw(func(c any) error {
+		session := c.(*sessionConn)
+		session.mode, session.initialized = mode, true
+		return nil
+	})
+	return mode, err
 }
 
-func mutate(ctx context.Context, x executor, tx *sql.Tx, statement string, values []any) (any, error) {
-	r, err := x.ExecContext(ctx, statement, values...)
+func discard(conn *sql.Conn) {
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+}
+
+func mutate(ctx context.Context, conn *sql.Conn, statement string, values []any) ([]byte, error) {
+	r, err := conn.ExecContext(ctx, statement, values...)
 	if err != nil {
-		if tx == nil {
-			return nil, databaseError("DDL failed or outcome unknown", err)
+		var server *mysql.MySQLError
+		if !errors.As(err, &server) && ctx.Err() != nil {
+			err = ctx.Err()
 		}
-		return nil, databaseError("write", err)
+		d := databaseError("write", err)
+		// 明确的解析或授权失败没有执行用户写入。其他服务端错误可能发生在部分写入之后。
+		switch d.MySQLCode {
+		case 1064, 1142, 1143:
+			return nil, d
+		}
+		d.OutcomeUnknown = true
+		d.Hint = "Changes may have been applied in part or in full. Verify before retrying. Never retry automatically. " + d.Hint
+		return nil, d
 	}
 	rows, err := r.RowsAffected()
 	if err != nil {
-		return nil, errors.New("cannot determine affected rows")
-	}
-	id, _ := r.LastInsertId()
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
-			return nil, errors.New("commit outcome unknown; do not retry automatically")
-		}
+		d := problem("SQL", "OUTCOME_UNKNOWN", "Cannot determine affected rows.", "Verify the result. Never retry automatically.")
+		d.OutcomeUnknown = true
+		return nil, d
 	}
 	out := map[string]string{"affectedRows": fmt.Sprint(rows)}
-	if id != 0 {
-		out["lastInsertId"] = fmt.Sprint(id)
+	if id, err := r.LastInsertId(); err == nil && id != 0 {
+		// 驱动将 MySQL OK 包的 uint64 原样转换为 int64，按原位模式恢复。
+		out["lastInsertId"] = strconv.FormatUint(uint64(id), 10)
 	}
-	return out, nil
+	return json.Marshal(out)
 }

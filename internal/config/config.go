@@ -99,8 +99,8 @@ func validate(profiles map[string]Profile) error {
 			if err := validateEndpoint(s.Address); err != nil {
 				return fmt.Errorf("profile %s ssh: %w", name, err)
 			}
-			if s.User == "" || s.KnownHosts == "" || s.Agent == (s.KeyFile != "") || (s.Agent && s.KeyPassphraseEnv != "") {
-				return fmt.Errorf("profile %s: ssh requires knownHosts, user, and exactly one of agent and keyFile", name)
+			if s.User == "" || s.Agent == (s.KeyFile != "") || (s.Agent && s.KeyPassphraseEnv != "") {
+				return fmt.Errorf("profile %s: ssh requires user and exactly one of agent and keyFile", name)
 			}
 		}
 	}

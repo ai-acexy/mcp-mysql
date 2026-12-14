@@ -10,7 +10,7 @@
 
 - **无需重启 Agent 即可热更新** — 修改 [YAML 配置](asserts/configuration.zh-CN.md#yaml)后，调用 `reload_database` 即可在当前会话中增删连接、切换数据库或调整权限。
 - **一个 MCP 服务连接多个实例** — 用一份配置管理 1–32 个连接，分别设置账号、连接池和访问权限。
-- **按连接限定数据库范围** — 每个连接可授权多个库，允许范围内的跨库联查，拒绝越界引用。
+- **按连接限定数据库范围** — 每个连接可授权多个库，允许范围内的跨库联查，检查 SQL 中直接引用的库名。
 - **默认只读，按需授权** — 每个连接可独立控制查询、新增、修改、删除和 DDL 权限。
 - **复杂 SQL 原样执行** — 支持 JOIN、子查询、CTE 和 UNION，通过校验的 SQL 不会被拆分或追加 `LIMIT`。
 - **参数绑定防止值注入** — 用 `?` 和 `params` 单独传值，保留引号、分号、反斜杠、中文和表情符号，无需手动拼接 SQL。
@@ -42,7 +42,9 @@ Start with read-only access. Ask for missing connection details, then list autho
 ## 运行要求
 
 - macOS 或 Linux（x64、ARM64），或 Windows x64。在 Windows 上连接 SSH 时请使用私钥文件，暂不支持 Windows 原生 SSH Agent 命名管道。
-- MySQL 8.x，使用 `utf8mb4` 和 InnoDB 基础表。建议使用最小权限的专用账号。
+- MySQL 8.x，使用 `utf8mb4`。建议使用最小权限的专用账号。
+
+**授权边界**：MCP 检查 SQL 直接引用的数据库和操作权限。授权库内的视图可以查询。视图读取的其他库、触发器和外键级联由 MySQL 控制，请审查对象定义及账号权限。
 
 ## 快速开始
 
@@ -146,6 +148,8 @@ YAML 模式下，在 `databases` 中增加连接后调用 `reload_database`。�
 - [YAML 配置与热重载](asserts/configuration.zh-CN.md#yaml)
 - [常见问题](asserts/configuration.zh-CN.md#常见问题)
 
+具有 `SELECT` 权限的连接可使用 [information_schema 查询表结构](asserts/configuration.zh-CN.md#表结构查询)，范围限定在该连接的授权库内。
+
 ## MCP 工具
 
 使用 `list_database_profiles` 查看可用环境和权限，再调用 `sql_execute`。YAML 模式额外提供 `reload_database`，重载成功后直接使用返回的完整授权列表 `profiles` 和版本 `revision`。详见[文件配置](asserts/configuration.zh-CN.md#yaml)。
@@ -154,12 +158,13 @@ YAML 模式下，在 `databases` 中增加连接后调用 `reload_database`。�
 {
   "profile": "dev",
   "revision": 1,
-  "sql": "SELECT DATABASE() AS current_db, ? AS message",
-  "params": ["hello"]
+  "sql": "SELECT DATABASE() AS current_db"
 }
 ```
 
-请将 `1` 替换为最近响应中的 `revision`。版本号可选，传入后可拒绝过期请求。参数按位置绑定到 `?`。列举和重载均不验证连接。
+请将 `1` 替换为最近响应中的 `revision`。每次启动随机生成初始版本号。写入和 DDL 必须传入最新版本号，查询也建议传入。固定 SQL 可直接执行，省略 `params`。动态值或不可信的输入用不加引号的 `?` 占位，按顺序放入 `params` 字符串数组。连续查询或切换已知连接时，复用最近一次列举或重载返回的列表及版本。连接状态缓存 30 秒，重载会强制重新探测。如果重载响应丢失，请重新列举以确认当前版本。
+
+查看各连接的 `available` 和失败时的 `error` 对象（故障层、错误码、说明和排查建议）。当 `status` 为 `unknown` 时，`available: false` 表示暂时无法确认连接状态，请稍后再检查。单个连接不可用不影响其他连接。
 
 ## 许可证
 

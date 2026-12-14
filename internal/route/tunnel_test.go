@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -267,6 +269,9 @@ func TestRouteMatrix(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), path, "-test.run=^TestRouteMatrix$", "-test.v", "-test.timeout=60s")
 		temp := t.TempDir()
 		cmd.Env = []string{"ROUTE_TEST_CHILD=1", "GODEBUG=x509usefallbackroots=1", "MYSQL_TEST_PORT=" + os.Getenv("MYSQL_TEST_PORT"), "TMPDIR=" + temp, "TMP=" + temp, "TEMP=" + temp}
+		if os.Getenv("MYSQL_TEST_PORT") != "" && os.Getenv("MYSQL_TEST_QUERY") == "1" {
+			cmd.Env = append(cmd.Env, "MYSQL_TEST_USER="+os.Getenv("MYSQL_TEST_USER"), "MYSQL_TEST_PASSWORD="+os.Getenv("MYSQL_TEST_PASSWORD"), "MYSQL_TEST_QUERY=1")
+		}
 		out, err := cmd.CombinedOutput()
 		t.Logf("%s", out)
 		if err != nil {
@@ -284,8 +289,9 @@ func TestRouteMatrix(t *testing.T) {
 	cert := server.TLS.Certificates[0]
 	matrix := func(t *testing.T, target string, check func(*testing.T, net.Conn)) {
 		for _, kind := range []string{"direct", "socks5", "http-connect", "https-connect"} {
-			for _, jump := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/ssh=%v", kind, jump), func(t *testing.T) {
+			for _, sshMode := range []string{"off", "verified", "unverified"} {
+				jump := sshMode != "off"
+				t.Run(fmt.Sprintf("%s/ssh=%s", kind, sshMode), func(t *testing.T) {
 					var proxyHits, sshHits atomic.Int32
 					p := config.Profile{Address: target}
 					next := target
@@ -298,6 +304,9 @@ func TestRouteMatrix(t *testing.T) {
 							mode = "encrypted"
 						}
 						p.SSH = testJump(t, target, mode, &sshHits)
+						if sshMode == "unverified" {
+							p.SSH.KnownHosts = ""
+						}
 						next = p.SSH.Address
 					}
 					if kind != "direct" {
@@ -314,10 +323,11 @@ func TestRouteMatrix(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer conn.Close()
+					// SSH 确认通道后才计数，完成数据往返可确保转发端已进入 relay。
+					check(t, conn)
 					if (proxyHits.Load() == 1) != (p.Proxy != nil) || (sshHits.Load() == 1) != jump {
 						t.Fatal("unexpected route")
 					}
-					check(t, conn)
 				})
 			}
 		}
@@ -355,6 +365,33 @@ func TestRouteMatrix(t *testing.T) {
 				}
 			})
 		})
+		if os.Getenv("MYSQL_TEST_QUERY") == "1" {
+			t.Run("MySQLQuery", func(t *testing.T) {
+				target := net.JoinHostPort("127.0.0.1", port)
+				matrix(t, target, func(t *testing.T, c net.Conn) {
+					cfg := mysql.NewConfig()
+					cfg.User, cfg.Passwd = os.Getenv("MYSQL_TEST_USER"), os.Getenv("MYSQL_TEST_PASSWORD")
+					if cfg.User == "" || cfg.Passwd == "" {
+						t.Fatal("missing local MySQL settings")
+					}
+					cfg.Net, cfg.Addr, cfg.Logger = "tcp", target, &mysql.NopLogger{}
+					// 仅交付已建立的隧道，连接失败时禁止驱动改走直连。
+					cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) { return c, nil }
+					connector, err := mysql.NewConnector(cfg)
+					if err != nil {
+						t.Fatal("invalid test connector")
+					}
+					db := sql.OpenDB(connector)
+					defer db.Close()
+					ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+					defer cancel()
+					var value int
+					if err := db.QueryRowContext(ctx, "SELECT ? + 1", 41).Scan(&value); err != nil || value != 42 {
+						t.Fatal("MySQL login or bound query failed")
+					}
+				})
+			})
+		}
 	}
 	t.Run("failures", func(t *testing.T) {
 		for _, failure := range []string{
@@ -423,6 +460,11 @@ func TestRouteMatrix(t *testing.T) {
 				if err == nil || c != nil {
 					t.Fatal("failed hop was not rejected")
 				}
+				want := map[string]string{"bad-host": "SSH_HOST_KEY_FAILED", "bad-user": "SSH_AUTH_FAILED", "wrong-target": "SSH_FORWARD_FAILED", "socks5": "PROXY_AUTH_FAILED", "https-connect": "PROXY_AUTH_FAILED", "wrong-hostname": "PROXY_TLS_FAILED", "refused-proxy": "PROXY_CONNECT_REJECTED", "proxy-before-ssh": "PROXY_AUTH_FAILED", "ssh-after-proxy": "SSH_HOST_KEY_FAILED"}
+				var failureInfo *Failure
+				if !errors.As(err, &failureInfo) || failureInfo.Code != want[failure] {
+					t.Errorf("expected %s, got %#v", want[failure], failureInfo)
+				}
 				if failure == "ssh-after-proxy" && (proxyHits.Load() != 1 || !strings.Contains(err.Error(), "SSH handshake")) {
 					t.Fatal("expected SSH failure after proxy forwarding", err)
 				}
@@ -489,5 +531,38 @@ func TestRouteCancellation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMissingKnownHosts(t *testing.T) {
+	_, err := sshDial(nil, config.SSH{KnownHosts: filepath.Join(t.TempDir(), "missing")})
+	if err == nil || !strings.Contains(err.Error(), "load SSH known_hosts") {
+		t.Fatal("missing host file must not disable verification", err)
+	}
+}
+
+func TestCloseStalledSSHStream(t *testing.T) {
+	target := listenOnce(t, "tcp", "127.0.0.1:0", func(c net.Conn) { io.Copy(io.Discard, c) })
+	p := config.Profile{Address: target, SSH: testJump(t, target, "key", new(atomic.Int32))}
+	dial, err := New(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c, err := dial(ctx, "tcp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := c.Read(make([]byte, 1)); done <- err }()
+	c.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("unexpected read")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SSH read still blocked")
 	}
 }

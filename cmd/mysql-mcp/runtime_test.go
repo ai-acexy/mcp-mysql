@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -22,17 +26,15 @@ func TestReloadDatabase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const base = "databases:\n  stable: {host: db.invalid, database: orders, user: u, password: placeholder}\n"
-	const dev = "  dev: {host: db.invalid, database: dev, user: u, password: placeholder}\n"
-	write(base + dev + "  old: {host: db.invalid, database: old, user: u, password: placeholder}\n")
+	const base = "databases:\n  stable: {host: 127.0.0.1, port: 1, database: orders, user: u, password: placeholder}\n"
+	const dev = "  dev: {host: 127.0.0.1, port: 1, database: dev, user: u, password: placeholder}\n"
+	write(base + dev + "  old: {host: 127.0.0.1, port: 1, database: old, user: u, password: placeholder}\n")
 	spec, err := config.LoadYAML(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newRuntime(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rt := newRuntime(spec)
+	initial := rt.revision
 	defer rt.close()
 	stable, prior := rt.dbs["stable"], rt.dbs["dev"]
 	st, ct := mcp.NewInMemoryTransports()
@@ -65,24 +67,30 @@ func TestReloadDatabase(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := rt.reload(cancelled); !errors.Is(err, context.Canceled) || rt.list().Revision != 1 {
+	if _, err := rt.reload(cancelled); !errors.Is(err, context.Canceled) || rt.revision != initial {
 		t.Fatal("cancelled reload changed state")
 	}
-	for _, bad := range []string{"databases: [placeholder", "transport: http\nhttp: {token: placeholder, profiles: [stable]}\n" + base, base + "  invalid: {host: db.invalid, database: a, user: u, password: placeholder, tls: {caFile: " + path + ".missing}}"} {
+	for _, bad := range []string{"databases: [placeholder", "transport: http\nhttp: {token: placeholder, profiles: [stable]}\n" + base, base + "  invalid: {host: 127.0.0.1, port: 1, database: a, user: u, password: placeholder, permissions: [unknown]}"} {
 		write(bad)
 		msg := callMCP(t, cs, "reload_database", map[string]any{}, true)
-		if !strings.Contains(msg, "Previous configuration remains active") || strings.Contains(msg, "placeholder") || strings.Contains(msg, path) || rt.list().Revision != 1 || rt.dbs["dev"] != prior {
+		if !strings.Contains(msg, "Previous configuration remains active") || strings.Contains(msg, "placeholder") || strings.Contains(msg, path) || rt.revision != initial || rt.dbs["dev"] != prior {
 			t.Fatal("reload rollback", msg)
 		}
 	}
-	write(base + strings.Replace(dev, "placeholder", "rotated", 1) + "  fresh: {host: db.invalid, database: fresh, user: u, password: placeholder}\n")
+	write(base + strings.Replace(dev, "placeholder", "rotated", 1) + "  fresh: {host: 127.0.0.1, port: 1, database: fresh, user: u, password: placeholder}\n")
+	changed := rt.active.Done()
 	msg := callMCP(t, cs, "reload_database", map[string]any{}, false)
+	select {
+	case <-changed:
+	default:
+		t.Fatal("old requests did not observe the revision switch")
+	}
 	var result reloadResult
-	if json.Unmarshal([]byte(msg), &result) != nil || result.Revision != 2 || result.ConnectionVerified ||
+	if json.Unmarshal([]byte(msg), &result) != nil || result.Revision != initial+1 || result.ConnectionVerified ||
 		!strings.Contains(result.NextAction, "sql_execute") || !result.ReloadSupported || len(result.Profiles) != 3 {
 		t.Fatal("invalid reload snapshot or instructions")
 	}
-	if strings.Contains(msg, "rotated") || strings.Contains(msg, "db.invalid") {
+	if strings.Contains(msg, "rotated") || strings.Contains(msg, "127.0.0.1") {
 		t.Fatal("reload leaked connection details")
 	}
 	if strings.Join(result.Updated, ",") != "dev" || strings.Join(result.Added, ",") != "fresh" ||
@@ -98,11 +106,25 @@ func TestReloadDatabase(t *testing.T) {
 	if json.Unmarshal([]byte(msg), &listed) != nil || !reflect.DeepEqual(result.profileList, listed) {
 		t.Fatal("reload and list returned different profile snapshots")
 	}
-	if !strings.Contains(msg, "fresh") || strings.Contains(msg, "old") || strings.Contains(msg, "rotated") || strings.Contains(msg, "db.invalid") {
+	if !strings.Contains(msg, "fresh") || strings.Contains(msg, "old") || strings.Contains(msg, "rotated") || strings.Contains(msg, "127.0.0.1") {
 		t.Error(msg)
 	}
+	out, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "sql_execute", Arguments: map[string]any{"profile": "stable", "sql": "SELECT 1"}})
+	if err != nil || !out.IsError || out.StructuredContent == nil || len(out.Content) != 1 {
+		t.Fatal("missing structured SQL error", err)
+	}
+	var issue diagnostic
+	text := out.Content[0].(*mcp.TextContent).Text
+	if json.Unmarshal([]byte(text), &issue) != nil || issue.Code != "MYSQL_CONNECTION_FAILED" || issue.Layer != "MYSQL" || strings.Contains(text, "127.0.0.1") {
+		t.Fatal("incorrect SQL diagnostic", text)
+	}
+	for _, item := range listed.Profiles {
+		if item.Failure == nil || item.Failure.Code != issue.Code || item.Failure.Layer != issue.Layer {
+			t.Fatal("inconsistent list/reload/execute diagnostics")
+		}
+	}
 	for name, want := range map[string]string{"old": "PERMISSION_DENIED", "dev": "CONFIGURATION_CHANGED"} {
-		msg = callMCP(t, cs, "sql_execute", map[string]any{"profile": name, "sql": "SELECT 1", "revision": 1}, true)
+		msg = callMCP(t, cs, "sql_execute", map[string]any{"profile": name, "sql": "SELECT 1", "revision": initial}, true)
 		if !strings.Contains(msg, want) {
 			t.Error(msg)
 		}
@@ -113,7 +135,7 @@ func TestReloadHTTPScope(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "http.yaml")
 	write := func(visible, access string) {
 		t.Helper()
-		data := "transport: http\nhttp: {token: placeholder, profiles: [" + visible + "]}\ndatabases:\n  dev: {host: db.invalid, user: u, password: placeholder, database: d, permissions: [" + access + "]}\n  prod: {host: db.invalid, user: u, password: placeholder, database: p}\n"
+		data := "transport: http\nhttp: {token: placeholder, profiles: [" + visible + "]}\ndatabases:\n  dev: {host: 127.0.0.1, port: 1, user: u, password: placeholder, database: d, permissions: [" + access + "]}\n  prod: {host: 127.0.0.1, port: 1, user: u, password: placeholder, database: p}\n"
 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -123,10 +145,8 @@ func TestReloadHTTPScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newRuntime(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rt := newRuntime(spec)
+	initial := rt.revision
 	defer rt.close()
 	write("dev, prod", "select")
 	if _, err := rt.reload(t.Context()); err == nil || !strings.Contains(err.Error(), "RESTART_REQUIRED") {
@@ -137,7 +157,174 @@ func TestReloadHTTPScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if list.Revision != 2 || len(list.Profiles) != 1 || list.Profiles[0].Name != "dev" || strings.Join(list.Profiles[0].Permissions, ",") != "INSERT" {
+	if list.Revision != initial+1 || len(list.Profiles) != 1 || list.Profiles[0].Name != "dev" || strings.Join(list.Profiles[0].Permissions, ",") != "INSERT" {
 		t.Fatal("wrong HTTP scope")
+	}
+}
+
+// 用内存驱动模拟成功、失败与超时，不建立真实数据库连接。
+type probeDriver struct {
+	ping func(context.Context) error
+}
+
+func (d probeDriver) Connect(context.Context) (driver.Conn, error) {
+	return probeConn{ping: d.ping}, nil
+}
+func (d probeDriver) Driver() driver.Driver { return nil }
+
+type probeConn struct {
+	driver.Conn
+	ping func(context.Context) error
+}
+
+func (c probeConn) Ping(ctx context.Context) error { return c.ping(ctx) }
+func (c probeConn) Close() error                   { return nil }
+
+func TestIsolatedProfiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profiles.yaml")
+	const valid = "  good: {host: 127.0.0.1, port: 1, database: d, user: u, password: placeholder}\n"
+	bad := "  bad: {host: 127.0.0.1, port: 1, database: d, user: u, password: placeholder, tls: {caFile: " + filepath.ToSlash(path) + ".missing}}\n"
+	write := func(profiles string) {
+		if err := os.WriteFile(path, []byte("databases:\n"+profiles), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(valid + bad)
+	spec, err := config.LoadYAML(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := newRuntime(spec)
+	initial := rt.revision
+	defer rt.close()
+	if rt.dbs["bad"] != nil || rt.dbs["good"] == nil {
+		t.Fatal("failed pool affected healthy profile")
+	}
+	rt.dbs["good"].Close()
+	var calls atomic.Int32
+	rt.dbs["good"] = &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { calls.Add(1); return nil }})}
+	check := func(l profileList) {
+		t.Helper()
+		if len(l.Profiles) != 2 || l.Profiles[0].Available || !strings.Contains(l.Profiles[0].Failure.Error(), "TLS CA") || strings.Contains(l.Profiles[0].Failure.Error(), path) || !l.Profiles[1].Available || l.Profiles[1].Failure != nil {
+			t.Fatal("incorrect availability")
+		}
+	}
+	check(rt.list(t.Context()))
+	if _, _, err := rt.execute(t.Context(), nil, statement{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "MYSQL_TLS_FAILED") {
+		t.Fatal(err)
+	}
+	result, err := rt.reload(t.Context())
+	if err != nil || result.ConnectionVerified || len(result.Removed) != 0 || result.Revision != initial+1 {
+		t.Fatal("partial reload failed", err)
+	}
+	check(result.profileList)
+	check(rt.list(t.Context()))
+	if calls.Load() != 2 {
+		t.Fatal("reload must refresh and seed cache", calls.Load())
+	}
+	write(valid)
+	result, err = rt.reload(t.Context())
+	if err != nil || !result.ConnectionVerified || strings.Join(result.Removed, ",") != "bad" {
+		t.Fatal("unavailable profile removal", err)
+	}
+	write(bad)
+	result, err = rt.reload(t.Context())
+	if err != nil || len(result.Profiles) != 1 || result.Profiles[0].Available || len(rt.dbs) != 0 {
+		t.Fatal("all unavailable configuration", err)
+	}
+}
+
+func TestProbeFailures(t *testing.T) {
+	spec := config.Config{Profiles: map[string]config.Profile{"failed": {}, "slow": {}, "works": {}}}
+	dbs := map[string]*profilePool{}
+	for name, ping := range map[string]func(context.Context) error{
+		"failed": func(context.Context) error { return errors.New("private connection details") },
+		"slow":   func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+		"works":  func(context.Context) error { return nil },
+	} {
+		db := sql.OpenDB(probeDriver{ping: ping})
+		defer db.Close()
+		dbs[name] = &profilePool{DB: db}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	rt := databaseRuntime{spec: spec, dbs: dbs, revision: 1}
+	got := rt.list(ctx).Profiles
+	if got[0].Available || got[0].Failure == nil || strings.Contains(got[0].Failure.Error(), "private") || got[1].Available || !strings.Contains(got[1].Failure.Error(), "deadline") || !got[2].Available {
+		t.Error("ping isolation or redaction failed")
+	}
+}
+
+type pendingSession struct {
+	countingSession
+	started chan struct{}
+	finish  chan struct{}
+}
+
+func (s *pendingSession) QueryContext(ctx context.Context, sql string, args []driver.NamedValue) (driver.Rows, error) {
+	if sql == "SELECT 1" {
+		close(s.started)
+		select {
+		case <-s.finish:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.countingSession.QueryContext(ctx, sql, args)
+}
+
+func TestReloadDrainsOutsideLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.yaml")
+	if err := os.WriteFile(path, []byte("databases:\n  new: {host: 127.0.0.1, port: 1, user: u, password: placeholder, database: d}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	session := &pendingSession{started: make(chan struct{}), finish: make(chan struct{})}
+	old := &profilePool{DB: sql.OpenDB(sessionConnector{countingConnector{session: session}})}
+	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: 5 * time.Second, MaxBytes: 256, MaxRows: 1}
+	rt := databaseRuntime{revision: 1, spec: config.Config{YAMLPath: path, Profiles: map[string]config.Profile{"old": p}}, dbs: map[string]*profilePool{"old": old}}
+	rt.active, rt.expire = context.WithCancel(t.Context())
+	defer rt.close()
+	query := make(chan error, 1)
+	go func() {
+		_, _, err := rt.execute(t.Context(), nil, statement{Profile: "old", SQL: "SELECT 1"})
+		query <- err
+	}()
+	select {
+	case <-session.started:
+	case err := <-query:
+		t.Fatal("query did not start", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("query timed out before reload")
+	}
+	done := make(chan error, 1)
+	go func() { _, err := rt.reload(t.Context()); done <- err }()
+	select {
+	case err := <-done:
+		if err != nil || rt.revision != 2 {
+			t.Fatal("reload", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload waited for the old request")
+	}
+	rt.cleanup.Wait()
+	if old.Ping() == nil {
+		t.Fatal("retired pool still open")
+	}
+	close(session.finish)
+	if err := <-query; err != nil || session.closed.Load() != 1 {
+		t.Fatal("retirement interrupted the query or leaked its connection", err)
+	}
+}
+
+func TestRevisionAndRetirementLimit(t *testing.T) {
+	a, b := newRuntime(config.Config{}), newRuntime(config.Config{})
+	defer a.close()
+	defer b.close()
+	if a.revision <= 0 || a.revision >= 1<<53 || a.revision == b.revision {
+		t.Fatal("invalid process revisions")
+	}
+	a.retiring.Store(2)
+	if _, err := a.reload(t.Context()); err == nil || toolDiagnostic(err).Code != "RELOAD_BUSY" {
+		t.Fatal("unbounded retirement")
 	}
 }

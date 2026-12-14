@@ -57,9 +57,9 @@ http:
 
 | 工具 | 参数 | 调用时机 |
 | --- | --- | --- |
-| `list_database_profiles` | `{}` | 初次选择环境或版本过期时，读取当前授权列表、版本和重载能力 |
-| `sql_execute` | 必填 `profile`、`sql`，可选 `params`、`revision` | 检查目标库和权限后执行一条语句。使用最近一次成功列举或重载返回的别名及版本 |
-| `reload_database` | `{}`，仅 YAML | 用户要求刷新时重新读取启动文件。不能传入文件名、凭据或权限 |
+| `list_database_profiles` | `{}` | 首次使用、连接异常、收到 `CONFIGURATION_CHANGED` 或用户要求查看状态时列举 |
+| `sql_execute` | 必填 `profile`、`sql`，写入和 DDL 另需 `revision`，`params` 可选 | 检查目标库和权限后执行一条语句。使用最近一次成功列举或重载返回的 `profiles[].name` 原值及顶层 `revision` |
+| `reload_database` | `{}`，仅 YAML | 按用户要求热加载 YAML，可新增、移除或更新连接配置，按需重建连接池。不能传入文件名、凭据或权限 |
 
 例如，将 YAML 中的 `dev` 改为 `staging`，保留 `prod`，首次成功重载可返回以下内容。
 
@@ -68,19 +68,25 @@ http:
   "revision": 2,
   "reloadSupported": true,
   "profiles": [
-    {"name": "prod", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
-    {"name": "staging", "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
+    {"name": "prod", "available": false, "error": {"layer": "SSH", "code": "SSH_AUTH_FAILED", "message": "SSH authentication failed.", "hint": "Check the SSH username, authorized keys and authentication methods."}, "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
+    {"name": "staging", "available": true, "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
   ],
   "added": ["staging"],
   "updated": [],
   "removed": ["dev"],
   "unchanged": ["prod"],
   "connectionVerified": false,
-  "nextAction": "Replace cached profiles with this list. Use the returned profile name and revision for sql_execute. No additional list call is needed."
+  "nextAction": "Use the returned profiles and revision directly for sql_execute. If the target is missing or unavailable, report it without switching profiles."
 }
 ```
 
-直接用 `profiles` 替换旧列表，无需再次列举。`revision` 从进程启动时的 1 开始，每次成功重载都会递增，即使内容未变。省略版本号就不会检查配置是否过期。重载等待在途执行结束后切换，配置校验或建池失败保留旧配置。数据库连接按需建立，列举和重载成功都不能证明账号能登录。
+直接用 `profiles` 替换旧列表，无需再次列举。进程启动时随机生成正整数 `revision`，示例数值仅供说明，每次成功重载都会递增，即使内容未变。写入和 DDL 必须使用最新版本号。查询可省略入参版本。切换后新请求立即使用新配置，等待连接的旧请求会被唤醒并返回 `CONFIGURATION_CHANGED`。执行和重试前均复核版本。已通过最终校验的语句可以按原权限完成，旧池在后台排空并关闭。配置格式或授权校验失败时保留原配置。若重载调用超时或响应丢失，先调用 `list_database_profiles` 确认当前版本。
+
+工具注册不要求数据库在线。同一会话连续执行 SQL 或切换已知连接时，复用最近一次列举或重载返回的列表和版本。语法错误和权限拒绝无需重新列举。
+
+每个连接池独立缓存探测结果 30 秒，包括成功和失败。并发列举共享正在进行的探测。缓存到期无需主动列举。列举只对没有有效缓存的可见连接池并行执行 Ping，无空闲连接时使用各自的 `connectTimeout`，有空闲连接时限时 3 秒。普通列举的所有探测共享 3 秒总预算。未完成的探测返回 `PROBE_TIMEOUT` 和未知状态，本次超时不写入缓存。重载保留各池独立时限。SQL 执行成功会刷新状态，连接异常会使缓存失效。重载会强制重新探测所有可见连接池。连接池初始化或探测失败的连接返回 `available: false` 和脱敏的 `error`，其他连接仍可使用。仅当所有可见连接探测成功时，重载结果中的 `connectionVerified` 才为真。若另有 `status: unknown`，则 `available: false` 表示暂时无法确认，请稍后重查。Ping 只反映当前连通性，不能证明 SQL 权限。
+
+即使所有连接都不可用，有效配置也会在重载后生效，不会回退到旧凭据。网络恢复后，失败状态最多可能保留 30 秒，可等缓存过期后再查看状态。建池失败时，请修正文件或凭据，再重载 YAML 或重启服务。
 
 ## 多连接与跨库联查
 
@@ -133,6 +139,7 @@ http:
 
 ```sql
 SHOW INDEX FROM purchases;
+SHOW CREATE TABLE purchases;
 ```
 
 ### 在生产实例内跨库联查
@@ -174,7 +181,7 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 | `CREATE TABLE`, `CREATE INDEX`, `DROP INDEX`, `ALTER TABLE … ADD COLUMN` | DDL |
 | `DROP TABLE`, `TRUNCATE TABLE`, `ALTER TABLE … DROP COLUMN` | DDL + DELETE |
 
-**写入前请确认。** 服务会核验 InnoDB 基础表，即使写入也需要账号具备读取权限。DML 还要求能确认直接授予的 `TRIGGER` 权限，并拒绝检测到触发器或相关外键的表。仅通过角色授权可能无法通过核验。请坚持最小权限原则，无法安全满足条件时保持只读。DDL 可能隐式提交，提交结果不明时不要自动重试。
+**授权边界**：MCP 在本地解析单条 SQL，校验直接引用的数据库、操作权限和参数数量。授权库中的表和视图均可访问，不逐表查询元数据。视图可能按定义者权限读取其他库。触发器、外键级联和存储引擎行为由 MySQL 控制。请使用最小权限账号并审查对象定义。每条物理连接首次执行时检查会话并确保开启自动提交。写入结果不明时禁止自动重试，非事务表可能部分生效，重复键等服务端错误也可能附带 `outcomeUnknown: true`。
 
 ## 代理与跳板机
 
@@ -210,12 +217,12 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 }
 ```
 
-使用前请核对跳板机的主机密钥。SSH 默认端口为 22。以下两种认证方式二选一。
+省略 `ssh.knownHosts`（环境变量后缀 `SSH_KNOWN_HOSTS`）时接受任意主机密钥，不读取或写入默认 known_hosts 文件。此时无法识别冒充跳板机的服务器。生产环境建议显式指定已核实主机密钥的文件绝对路径。指定后，文件不存在、主机未知或密钥不匹配都会失败，不会降级。SSH 默认端口为 22。以下两种认证方式二选一。
 
 - **SSH Agent** — 设置 `SSH_AGENT=true`，确保 MCP 进程可以访问 `SSH_AUTH_SOCK`。
 - **私钥文件** — 省略 `SSH_AGENT`，配置 `SSH_KEY_FILE`。加密私钥还需设置 `SSH_KEY_PASSPHRASE`。
 
-同时配置两组时，代理连接跳板机，再由跳板机建立到 MySQL 的转发通道。无需手动开启本地转发端口。任何一跳失败都会终止连接。MySQL TLS 默认关闭。HTTPS 代理证书和 SSH 主机密钥仍独立校验，最后一跳可能未加密。
+同时配置两组时，代理连接跳板机，再由跳板机建立到 MySQL 的转发通道。无需手动开启本地转发端口。任何一跳失败都会终止连接。MySQL TLS 默认关闭。HTTPS 代理证书校验独立于可选的 SSH 主机密钥校验，最后一跳可能未加密。
 
 ## 本地服务与令牌认证
 
@@ -233,13 +240,41 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 
 监听地址、路径和来源限制见[HTTP 参数](#http)。
 
+## 表结构查询
+
+具有 `SELECT` 权限的连接可直接查询下表中的 `information_schema` 元数据，无需把系统库加入配置。每次使用一张表，按当前连接授权库限定范围。例如，向 `sql_execute` 传入以下语句和 `params: ["purchases"]`。
+
+```sql
+SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+ORDER BY ORDINAL_POSITION
+```
+
+| 元数据表 | 必须限制的列 |
+| --- | --- |
+| `SCHEMATA` | `SCHEMA_NAME` |
+| `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
+| `CHECK_CONSTRAINTS` | `CONSTRAINT_SCHEMA` |
+| `KEY_COLUMN_USAGE` | `TABLE_SCHEMA`, `REFERENCED_TABLE_SCHEMA` |
+| `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_SCHEMA` |
+
+每个必填列都必须通过 `=` 或 `IN` 限定为授权库，可使用 `DATABASE()`、字符串或 `?` 绑定值。每个 `OR` 分支都要满足范围限制。查询非外键时，`REFERENCED_TABLE_SCHEMA IS NULL` 也有效。此入口不支持 JOIN、子查询、CTE 或 UNION。收到 `METADATA_SCOPE_REQUIRED` 时按提示补充条件，收到 `PERMISSION_DENIED` 时停止。
+
 ## 查询语句与返回结果
 
-例如，需要查询带单引号的文本时，可以这样调用 `sql_execute`。SQL 里的占位符不加引号，值通过参数单独传入。
+固定 SQL 可直接传给 `sql_execute`，省略 `params`。
+
+```json
+{"profile": "dev", "revision": 1, "sql": "SELECT DATABASE() AS current_db"}
+```
+
+动态值或不可信的输入用不加引号的 `?` 占位，按顺序将字符串放入 `params`。两个示例中的 `1` 都应替换为最近一次列举或重载返回的版本。
 
 ```json
 {
   "profile": "dev",
+  "revision": 1,
   "sql": "SELECT ? AS sample",
   "params": [
     "O'Reilly"
@@ -254,23 +289,41 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 ```
 
 - `sql` 为单条 UTF-8 语句，最多 64 KiB。可选的 `params` 最多接受 128 个按位置绑定的字符串，每个最多 64 KiB。标识符不能作为值绑定。
-- 可用 `SHOW TABLES`、`SHOW COLUMNS FROM purchases`、`SHOW INDEX FROM purchases` 或 `EXPLAIN SELECT …` 查看结构和计划。使用 `list_database_profiles` 获取授权库列表。`SHOW DATABASES`、`USE`、可执行注释、优化器提示、例程及未经许可的函数会被拒绝。
+- 可用 `SHOW TABLES`、`SHOW COLUMNS FROM purchases`、`SHOW INDEX FROM purchases` 或 `EXPLAIN SELECT …` 查看结构和计划。从已缓存的连接列表查看授权库。`SHOW DATABASES`、`USE`、可执行注释、优化器提示、例程及未经许可的函数会被拒绝。
+- 遇到临时连接故障，服务端可在原超时内用同一连接配置重新获取连接，对已授权的查询最多重试一次。重试会丢弃之前读取的部分结果，从头执行。再次失败时，最终错误包含 `retryCount: 1`。写入和 DDL 不自动重试。
 - 查询返回 JSON 文本，包含 `columns`、`rows` 和 `truncated`。每行是数组，可保留同名列。整数以字符串表示，非 UTF-8 字节使用 `base64` 对象。数据库返回值应当作不可信数据处理。
 - 写入返回字符串形式的 `affectedRows` 和可选的 `lastInsertId`。`MAX_ROWS` 只限制返回行数，不限制 UPDATE 或 DELETE 的作用范围。
 
+服务同时受理最多 16 个 SQL 调用（含等待连接的请求）和 8 个其他工具调用，原始参数合计最多 64 MiB。连接池满时排队，等待时间计入查询时限。结果大小按单次响应限制，多条大结果查询并发时内存占用会增加。HTTP 请求体最多 10 MiB。客户端断开会取消工具上下文，写入仍可能已经生效。
+
+探索性查询建议主动使用 `LIMIT`。结果截断时会关闭物理连接以停止读取剩余数据。字节预算限制返回 JSON，驱动仍可能读取完整行。HTTP 每次写入或刷新时重新设置 15 秒写入期限。
+
 ## 常见问题
+
+列举和重载时，仅不可用的连接附带 `profiles[].error`。工具执行失败时，诊断直接位于 MCP 错误结果的 `structuredContent` 和 JSON 文本中。读取 `layer`、`code`、`message` 和 `hint`。MySQL 服务端错误附带 `mysqlCode` 和有效的 `sqlState`。例如 `MYSQL_PERMISSION_DENIED` 表示数据库账号授权不足，`POLICY` 层的 `PERMISSION_DENIED` 表示 MCP 策略拒绝。
 
 在与 MCP 客户端相同的环境下执行 `npx -y @acexy/mysql-mcp --check dev`。该命令执行认证连接检查后退出，不验证 SQL 权限。
 
 | 现象 | 排查方法 |
 | --- | --- |
+| `REVISION_REQUIRED` | 写入与 DDL 必须传入目标连接所在列表的顶层版本号。 |
+| `POOL_BUSY` / `HEALTH_CHANGED` | 池已满或探测期间状态变化时无法确认状态，返回 available=false 和原因，不缓存为故障。稍后重查。 |
+| `PROXY` | 检查代理可达性、认证、HTTPS 证书或 CONNECT 策略。 |
+| `SSH` | 根据错误码检查跳板机、主机密钥、私钥、登录认证或转发权限。 |
+| `MYSQL` | 检查 MySQL 监听、认证、TLS、数据库名称及账号授权。 |
+| `TRANSPORT` | 传输异常，无法确认具体故障节点。检查整条连接路径。 |
+| `QUERY_TIMEOUT` | 检查执行计划和锁等待。 |
+| `INVALID_PARAMS` | 核对参数数量、顺序及长度，字符串和注释中的问号不计入。 |
+| `outcomeUnknown: true` / `OUTCOME_UNKNOWN` | 先核实写入结果，不要自动重试。 |
+| `SERVER_BUSY` | 调用数量或参数总量超限。连接池满且等待超时返回 `POOL_BUSY`。请等待已有调用完成。 |
+| HTTP 429 | 最多并发处理 32 个已认证请求。按 Retry-After 等待。 |
 | `CONFIGURATION_CHANGED` | 重新列举并确认目标。不要自动重试结果不明的写入。 |
-| `PERMISSION_DENIED` | 停止调用。核对环境、操作权限、对象检查和账号授权。 |
-| `RELOAD_BUSY` / `RELOAD_FAILED` | 已有重载正在进行，或文件校验、建池失败。检查原因并确认当前版本。 |
+| `PERMISSION_DENIED` | 停止调用。核对 MCP 环境、数据库范围和操作权限。 |
+| `RELOAD_BUSY` / `RELOAD_FAILED` | 已有重载进行中、两批旧池尚未排空，或文件校验失败。检查原因并确认当前版本。 |
 | `RESTART_REQUIRED` | 传输方式或 HTTP 设置发生变化，需要重启服务。 |
 | MySQL 1045 / 3159 | 分别核对认证与允许的来源，或服务端对安全传输的要求。 |
 | 找不到连接 | 检查当前配置来源、连接别名、权限开关和 HTTP 可见列表。修改 YAML 后重载，修改环境变量后重启。 |
-| 能连上但查询失败 | 检查 MySQL 8.x 会话、`utf8mb4`、库名大小写、InnoDB 基础表类型与元数据可见性。 |
+| 能连上但查询失败 | 检查 MySQL 8.x 会话、`utf8mb4`、库名大小写、对象是否存在及账号授权。 |
 | 经 SSH 连接时 TLS 报错 | 独立核对 MySQL 证书对应的 CA 和 `TLS_SERVER_NAME`，以及 SSH 主机密钥。 |
 | HTTP 401 / 403 / 404 | 依次核对令牌、Origin、Host、端口和路径。 |
 
@@ -334,11 +387,13 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 
 | 后缀 | YAML | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `CONNECT_TIMEOUT` | `limits.connectTimeout` | `8s` | 拨号超时。 |
-| `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | 包括等待连接和读取结果的时间。 |
-| `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | 每个池最多打开的连接数。 |
-| `MAX_ROWS` | `limits.maxRows` | `500` | 最多返回的行数。 |
-| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。 |
+| `CONNECT_TIMEOUT` | `limits.connectTimeout` | `8s` | 拨号超时。 上限 2m。 |
+| `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | 包括等待连接和读取结果的时间。 上限 30m。 |
+| `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | 每个池最多打开的连接数。 上限 128。 |
+| `MAX_ROWS` | `limits.maxRows` | `500` | 最多返回的行数。 上限 100000。 |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。 上限 33554432 (32 MiB)。 |
+
+空闲期间不会周期性发送 MySQL Ping。每个连接池最多保留两个空闲连接，空闲回收时间为 2 分钟，连接总寿命为 15 分钟。若代理或跳板机关闭了空闲连接，下次访问可能需要重新建连。仅符合条件的读取可重试一次。
 
 ### 代理参数
 
@@ -361,7 +416,7 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 | `SSH_HOST` | `ssh.host` | 必填 | 跳板主机。 |
 | `SSH_PORT` | `ssh.port` | `22` | 跳板端口。 |
 | `SSH_USER` | `ssh.user` | 必填 | SSH 登录用户名。 |
-| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | 必填 | 主机密钥校验文件。 |
+| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | — | 主机密钥校验文件的绝对路径。省略时不验证主机身份。 |
 | `SSH_AGENT` | `ssh.agent` | `false` | 使用 `SSH_AUTH_SOCK` 指定的代理程序，与私钥文件互斥。 |
 | `SSH_KEY_FILE` | `ssh.keyFile` | — | 未使用 SSH Agent 时必填。 |
 | `SSH_KEY_PASSPHRASE` | `ssh.keyPassphrase` | — | 仅用于加密私钥文件。 |

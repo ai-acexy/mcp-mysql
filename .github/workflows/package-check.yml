@@ -14,12 +14,14 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: false
@@ -29,5 +31,19 @@ jobs:
           go mod verify
           go vet ./...
           go test ./...
+          node --test scripts/publish-release.test.mjs
           node scripts/pack.mjs
           node scripts/smoke-npx.mjs --real
+      # 标签发布只使用 Linux 已验证的制品，其他平台仅检查兼容性。
+      - name: Check release archives
+        if: github.ref_type == 'tag' && matrix.os == 'ubuntu-24.04'
+        run: node scripts/check-release.mjs "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag' && matrix.os == 'ubuntu-24.04'
+        with:
+          name: npm-${{ github.sha }}
+          path: |
+            dist/*.tgz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0

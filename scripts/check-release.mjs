@@ -23,6 +23,7 @@ for (const target of [...targets, 'wrapper']) {
   const manifest = JSON.parse(extract('package.json'));
   assert.equal(manifest.name, id);
   assert.equal(manifest.version, version);
+  assert.equal(manifest.repository.url, 'git+https://github.com/ai-acexy/mcp-mysql.git');
   assert.deepEqual(manifest.publishConfig, { access: 'public', registry });
   assert.equal(manifest.scripts, undefined);
   if (wrapper) {

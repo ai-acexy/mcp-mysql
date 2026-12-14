@@ -6,6 +6,16 @@ import (
 	"testing"
 )
 
+func TestListOrderAndDuplicates(t *testing.T) {
+	items, err := list("z, A, a")
+	if err != nil || len(items) != 3 || items[0] != "z" || items[1] != "A" || items[2] != "a" {
+		t.Fatal(items, err)
+	}
+	if _, err := list("one,two, one "); err == nil {
+		t.Fatal("duplicate accepted")
+	}
+}
+
 func TestEnvironment(t *testing.T) {
 	base := []string{"MCP_MYSQL_PROFILES=prod", "MCP_MYSQL_PROD_DATABASE=orders, users", "MCP_MYSQL_PROD_HOST=db.example", "MCP_MYSQL_PROD_USER=reader", "MCP_MYSQL_PROD_PASSWORD=placeholder"}
 	cfg, err := read(base)
@@ -51,11 +61,30 @@ func TestUserDoesNotDeterminePermissions(t *testing.T) {
 	}
 }
 
+func TestOptionalKnownHosts(t *testing.T) {
+	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.invalid", "MCP_MYSQL_DEV_DATABASE=orders", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_PASSWORD=placeholder", "MCP_MYSQL_DEV_SSH_HOST=jump.invalid", "MCP_MYSQL_DEV_SSH_USER=test", "MCP_MYSQL_DEV_SSH_AGENT=true"}
+	for _, path := range []string{"", filepath.Join(t.TempDir(), "hosts")} {
+		env := base
+		if path != "" {
+			env = append(base, "MCP_MYSQL_DEV_SSH_KNOWN_HOSTS="+path)
+		}
+		cfg, err := read(env)
+		if err != nil || cfg.Profiles["dev"].SSH == nil || cfg.Profiles["dev"].SSH.KnownHosts != path {
+			t.Fatal("unexpected host verification settings", err)
+		}
+	}
+	for _, path := range []string{"", "relative"} {
+		if _, err := read(append(base, "MCP_MYSQL_DEV_SSH_KNOWN_HOSTS="+path)); err == nil {
+			t.Error("accepted invalid explicit path")
+		}
+	}
+}
+
 func TestTLSConfig(t *testing.T) {
 	fixture := filepath.Join(t.TempDir(), "example")
 	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.example", "MCP_MYSQL_DEV_DATABASE=orders", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
 	proxy := []string{"PROXY_TYPE=socks5", "PROXY_HOST=proxy.example", "PROXY_PORT=1080"}
-	ssh := []string{"SSH_HOST=ssh.example", "SSH_USER=test", "SSH_KNOWN_HOSTS=/example", "SSH_AGENT=true"}
+	ssh := []string{"SSH_HOST=ssh.example", "SSH_USER=test", "SSH_AGENT=true"}
 	for _, route := range [][]string{nil, proxy, ssh, append(proxy, ssh...)} {
 		for _, tc := range []struct {
 			settings         string
@@ -81,6 +110,21 @@ func TestTLSConfig(t *testing.T) {
 	for _, key := range []string{"MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS=false", "MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS=true", "MCP_MYSQL_LOG_LEVEL=info"} {
 		if _, err := read(append(base, key)); err == nil || !strings.Contains(err.Error(), "unexpected variable") {
 			t.Errorf("expected unknown setting rejection for %s: %v", key, err)
+		}
+	}
+}
+
+func TestResourceCeilings(t *testing.T) {
+	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=localhost", "MCP_MYSQL_DEV_DATABASE=d", "MCP_MYSQL_DEV_USER=u", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
+	for _, tc := range []struct{ key, max, over string }{
+		{"MAX_OPEN_CONNS", "128", "129"}, {"MAX_ROWS", "100000", "100001"}, {"MAX_RESULT_BYTES", "33554432", "33554433"}, {"CONNECT_TIMEOUT", "2m", "121s"}, {"QUERY_TIMEOUT", "30m", "1801s"},
+	} {
+		key := "MCP_MYSQL_DEV_" + tc.key + "="
+		if _, err := read(append(base, key+tc.max)); err != nil {
+			t.Fatal(tc.key, err)
+		}
+		if _, err := read(append(base, key+tc.over)); err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Fatal("accepted", tc.key)
 		}
 	}
 }
