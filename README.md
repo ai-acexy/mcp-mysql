@@ -10,7 +10,7 @@
 
 - **Reload without restarting your agent** — Edit the [YAML file](asserts/configuration.md#yaml) and call `reload_database` to add or remove connections, switch databases or change permissions in the same session.
 - **Multiple instances, one MCP server** — Manage 1–32 profiles in one configuration, each with its own account, connection pool and permissions.
-- **Database scope per profile** — Allow joins across selected databases and reject references outside the profile’s scope.
+- **Database scope per profile** — Allow joins across selected databases and check database names referenced directly in SQL.
 - **Read-only by default** — Control SELECT, INSERT, UPDATE, DELETE and DDL independently for each profile.
 - **Complex SQL, preserved as written** — Use joins, subqueries, CTEs and unions. The server executes approved SQL without splitting statements or appending `LIMIT`.
 - **Injection protection for bound values** — Pass values separately with `?` and `params` to preserve quotes, semicolons, backslashes, Unicode and emoji without manual SQL escaping.
@@ -42,7 +42,9 @@ If your assistant cannot open links, paste the [full setup prompt](asserts/agent
 ## Requirements
 
 - macOS or Linux (x64 or ARM64), or Windows x64. On Windows, use a key file for SSH. Native Windows SSH Agent named pipes are currently unsupported.
-- MySQL 8.x with `utf8mb4`, InnoDB base tables and a dedicated account with the minimum required privileges.
+- MySQL 8.x with `utf8mb4` and a dedicated account with the minimum required privileges.
+
+**Access scope** — MCP checks the databases referenced directly in SQL and the requested operations. Views in allowed databases can expose data from other databases. Review MySQL grants, view definitions, triggers and cascading foreign keys.
 
 ## Quick start
 
@@ -154,12 +156,13 @@ Call `list_database_profiles` to discover permissions and pass a profile to `sql
 {
   "profile": "dev",
   "revision": 1,
-  "sql": "SELECT DATABASE() AS current_db, ? AS message",
-  "params": ["hello"]
+  "sql": "SELECT DATABASE() AS current_db"
 }
 ```
 
-Use the actual `revision` from the latest response in place of `1`. It is optional and guards against stale requests. Values bind to positional `?` placeholders. Reuse the latest list and revision across queries and known profiles. Connection status is cached for 30 seconds. Reload always probes again. Check each profile’s `available` flag and optional `reason`. A failed connection leaves the other profiles usable.
+Use the actual `revision` from the latest response in place of `1`. Use the returned revision for all requests. It is required for writes and DDL and optional for reads. Each process starts with a random revision. Omit `params` for static SQL. For dynamic or untrusted values, use unquoted `?` placeholders and pass the values as strings in `params` in SQL order. Reuse the latest list and revision across queries and known profiles. Connection status is cached for 30 seconds. Reload always probes again. If a reload response is lost, list profiles again to confirm the active revision.
+
+Check each profile’s `available` flag and optional `error` object (`layer`, `code`, `message`, `hint`). If `status` is `unknown`, the check was inconclusive. Check again later. A failed connection leaves the other profiles usable.
 
 ## License
 

@@ -150,6 +150,20 @@ func (r *reader) profile(name string) Profile {
 			DDL:    r.flag("ALLOW_DDL", false),
 		},
 	}
+	for _, limit := range []struct {
+		field, max string
+		exceeded   bool
+	}{
+		{"MAX_OPEN_CONNS", "128", p.MaxOpen > 128},
+		{"MAX_ROWS", "100000", p.MaxRows > 100000},
+		{"MAX_RESULT_BYTES", "33554432", p.MaxBytes > 32<<20},
+		{"CONNECT_TIMEOUT", "2m", p.ConnectTimeout > 2*time.Minute},
+		{"QUERY_TIMEOUT", "30m", p.QueryTimeout > 30*time.Minute},
+	} {
+		if limit.exceeded && r.err == nil {
+			r.err = fmt.Errorf("%s%s exceeds maximum %s", r.base, limit.field, limit.max)
+		}
+	}
 	p.TLSEnabled = r.flag("TLS_ENABLED", p.CAFile != "" || p.TLSServerName != "")
 	if !slices.Contains(dbs, p.Database) {
 		r.invalid("DEFAULT_DATABASE")

@@ -18,6 +18,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+type result struct {
+	Columns   []string `json:"columns"`
+	Rows      [][]any  `json:"rows"`
+	Truncated bool     `json:"truncated"`
+}
+
 // 只在明确指定的本机测试实例创建随机命名的库和账号，不接触已有业务表。
 func TestLocalMySQL(t *testing.T) {
 	port := os.Getenv("MYSQL_TEST_PORT")
@@ -72,6 +78,7 @@ func TestLocalMySQL(t *testing.T) {
 		setup("create table", "CREATE TABLE "+name+".items (id INT PRIMARY KEY, label VARCHAR(160)) ENGINE=InnoDB")
 		setup("seed", "INSERT INTO "+name+".items VALUES (1,'"+name+"')")
 	}
+	setup("create view", "CREATE VIEW "+a+".labels AS SELECT label FROM "+b+".items")
 	account := "'" + id + "'@'%'"
 	secret := "Aa9!" + rand.Text()
 	setup("create reader", "CREATE USER "+account+" IDENTIFIED BY '"+secret+"'")
@@ -113,9 +120,15 @@ func TestLocalMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
+	for _, stmt := range []string{"UPDATE items SET label='unused' WHERE 1=0", "/* check */ CREATE TABLE missing_revision(id INT)"} {
+		msg := callMCP(t, cs, "sql_execute", map[string]any{"profile": "both", "sql": stmt}, true)
+		if !strings.Contains(msg, "REVISION_REQUIRED") {
+			t.Fatal("write without revision", msg)
+		}
+	}
 	call := func(name, sql string, deny bool, params ...string) string {
 		t.Helper()
-		args := map[string]any{"profile": name, "sql": sql}
+		args := map[string]any{"profile": name, "sql": sql, "revision": 1}
 		if len(params) > 0 {
 			args["params"] = params
 		}
@@ -166,6 +179,15 @@ func TestLocalMySQL(t *testing.T) {
 	call("single", "SELECT * FROM information_schema.PROCESSLIST", true)
 	call("single", "SELECT * FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? OR 1=1", true, a)
 	t.Log("scoped metadata and wide-account denials passed")
+	expect("single", "SELECT label FROM labels", b)
+	call("single", "SHOW CREATE TABLE items", false)
+	call("single", "SHOW CREATE TABLE "+b+".items", true)
+	if msg := call("single", "SELECT ?", true); !strings.Contains(msg, "INVALID_PARAMS") {
+		t.Fatal("missing parameter diagnostic")
+	}
+	if msg := call("single", "SELECT * FROM absent_table", true); !strings.Contains(msg, "1146") {
+		t.Fatal("missing table diagnostic")
+	}
 	expect("single", "SELECT label FROM items", a)
 	expect("both", "SELECT label FROM items", b)
 	expect("both", "SELECT x.label FROM "+a+".items x JOIN "+b+".items y ON x.id=y.id", a)
@@ -178,15 +200,27 @@ func TestLocalMySQL(t *testing.T) {
 		"SELECT * FROM items UNION SELECT * FROM " + b + ".items",
 		"SELECT 1; SELECT 2", "DELETE FROM items", "DROP TABLE items",
 	} {
-		if !strings.Contains(call("single", statement, true), "query policy") {
+		var issue diagnostic
+		if json.Unmarshal([]byte(call("single", statement, true)), &issue) != nil || (issue.Layer != "POLICY" && issue.Layer != "SQL") {
 			t.Fatal("expected policy rejection")
 		}
 	}
 	t.Log("default database, JOIN, isolation, read-only and reader checks passed")
 	value := "中文 O'Reilly; -- ? \\ 💡"
 	expect("single", "SELECT ?", value, value)
+	setup("create payloads", "CREATE TABLE "+a+".payloads (txt MEDIUMTEXT, bin MEDIUMBLOB)")
+	setup("seed payloads", "INSERT INTO "+a+".payloads VALUES (REPEAT('a',600000),REPEAT(0xff,410000))")
+	for _, sql := range []string{"SELECT txt FROM payloads", "SELECT bin FROM payloads"} {
+		var r result
+		raw := call("single", sql, false)
+		if json.Unmarshal([]byte(raw), &r) != nil || !r.Truncated || len(r.Rows) != 0 || len(raw) > p.MaxBytes {
+			t.Fatal("oversized result not truncated")
+		}
+	}
+	expect("single", "SELECT 1", "1")
 	call("both", "CREATE TABLE scratch (id INT PRIMARY KEY, label VARCHAR(160)) ENGINE=InnoDB", false)
-	call("both", "INSERT INTO scratch VALUES (?,?)", false, "1", value)
+	setup("create trigger", "CREATE TRIGGER "+b+".scratch_insert BEFORE INSERT ON "+b+".scratch FOR EACH ROW SET NEW.id=1")
+	call("both", "INSERT INTO scratch VALUES (?,?)", false, "2", value)
 	expect("both", "SELECT label FROM scratch WHERE id=?", value, "1")
 	call("both", "UPDATE scratch SET label=? WHERE id=?", false, "updated", "1")
 	expect("both", "SELECT label FROM scratch", "updated")

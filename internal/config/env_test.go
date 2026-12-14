@@ -103,3 +103,18 @@ func TestTLSConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestResourceCeilings(t *testing.T) {
+	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=localhost", "MCP_MYSQL_DEV_DATABASE=d", "MCP_MYSQL_DEV_USER=u", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
+	for _, tc := range []struct{ key, max, over string }{
+		{"MAX_OPEN_CONNS", "128", "129"}, {"MAX_ROWS", "100000", "100001"}, {"MAX_RESULT_BYTES", "33554432", "33554433"}, {"CONNECT_TIMEOUT", "2m", "121s"}, {"QUERY_TIMEOUT", "30m", "1801s"},
+	} {
+		key := "MCP_MYSQL_DEV_" + tc.key + "="
+		if _, err := read(append(base, key+tc.max)); err != nil {
+			t.Fatal(tc.key, err)
+		}
+		if _, err := read(append(base, key+tc.over)); err == nil || !strings.Contains(err.Error(), tc.key) {
+			t.Fatal("accepted", tc.key)
+		}
+	}
+}

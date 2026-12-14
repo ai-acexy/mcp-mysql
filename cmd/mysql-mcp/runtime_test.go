@@ -34,6 +34,7 @@ func TestReloadDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newRuntime(spec)
+	initial := rt.revision
 	defer rt.close()
 	stable, prior := rt.dbs["stable"], rt.dbs["dev"]
 	st, ct := mcp.NewInMemoryTransports()
@@ -66,20 +67,20 @@ func TestReloadDatabase(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := rt.reload(cancelled); !errors.Is(err, context.Canceled) || rt.revision != 1 {
+	if _, err := rt.reload(cancelled); !errors.Is(err, context.Canceled) || rt.revision != initial {
 		t.Fatal("cancelled reload changed state")
 	}
 	for _, bad := range []string{"databases: [placeholder", "transport: http\nhttp: {token: placeholder, profiles: [stable]}\n" + base, base + "  invalid: {host: 127.0.0.1, port: 1, database: a, user: u, password: placeholder, permissions: [unknown]}"} {
 		write(bad)
 		msg := callMCP(t, cs, "reload_database", map[string]any{}, true)
-		if !strings.Contains(msg, "Previous configuration remains active") || strings.Contains(msg, "placeholder") || strings.Contains(msg, path) || rt.revision != 1 || rt.dbs["dev"] != prior {
+		if !strings.Contains(msg, "Previous configuration remains active") || strings.Contains(msg, "placeholder") || strings.Contains(msg, path) || rt.revision != initial || rt.dbs["dev"] != prior {
 			t.Fatal("reload rollback", msg)
 		}
 	}
 	write(base + strings.Replace(dev, "placeholder", "rotated", 1) + "  fresh: {host: 127.0.0.1, port: 1, database: fresh, user: u, password: placeholder}\n")
 	msg := callMCP(t, cs, "reload_database", map[string]any{}, false)
 	var result reloadResult
-	if json.Unmarshal([]byte(msg), &result) != nil || result.Revision != 2 || result.ConnectionVerified ||
+	if json.Unmarshal([]byte(msg), &result) != nil || result.Revision != initial+1 || result.ConnectionVerified ||
 		!strings.Contains(result.NextAction, "sql_execute") || !result.ReloadSupported || len(result.Profiles) != 3 {
 		t.Fatal("invalid reload snapshot or instructions")
 	}
@@ -102,8 +103,22 @@ func TestReloadDatabase(t *testing.T) {
 	if !strings.Contains(msg, "fresh") || strings.Contains(msg, "old") || strings.Contains(msg, "rotated") || strings.Contains(msg, "127.0.0.1") {
 		t.Error(msg)
 	}
+	out, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "sql_execute", Arguments: map[string]any{"profile": "stable", "sql": "SELECT 1"}})
+	if err != nil || !out.IsError || out.StructuredContent == nil || len(out.Content) != 1 {
+		t.Fatal("missing structured SQL error", err)
+	}
+	var issue diagnostic
+	text := out.Content[0].(*mcp.TextContent).Text
+	if json.Unmarshal([]byte(text), &issue) != nil || issue.Code != "MYSQL_CONNECTION_FAILED" || issue.Layer != "MYSQL" || strings.Contains(text, "127.0.0.1") {
+		t.Fatal("incorrect SQL diagnostic", text)
+	}
+	for _, item := range listed.Profiles {
+		if item.Failure == nil || item.Failure.Code != issue.Code || item.Failure.Layer != issue.Layer {
+			t.Fatal("inconsistent list/reload/execute diagnostics")
+		}
+	}
 	for name, want := range map[string]string{"old": "PERMISSION_DENIED", "dev": "CONFIGURATION_CHANGED"} {
-		msg = callMCP(t, cs, "sql_execute", map[string]any{"profile": name, "sql": "SELECT 1", "revision": 1}, true)
+		msg = callMCP(t, cs, "sql_execute", map[string]any{"profile": name, "sql": "SELECT 1", "revision": initial}, true)
 		if !strings.Contains(msg, want) {
 			t.Error(msg)
 		}
@@ -125,6 +140,7 @@ func TestReloadHTTPScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newRuntime(spec)
+	initial := rt.revision
 	defer rt.close()
 	write("dev, prod", "select")
 	if _, err := rt.reload(t.Context()); err == nil || !strings.Contains(err.Error(), "RESTART_REQUIRED") {
@@ -135,7 +151,7 @@ func TestReloadHTTPScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if list.Revision != 2 || len(list.Profiles) != 1 || list.Profiles[0].Name != "dev" || strings.Join(list.Profiles[0].Permissions, ",") != "INSERT" {
+	if list.Revision != initial+1 || len(list.Profiles) != 1 || list.Profiles[0].Name != "dev" || strings.Join(list.Profiles[0].Permissions, ",") != "INSERT" {
 		t.Fatal("wrong HTTP scope")
 	}
 }
@@ -173,6 +189,7 @@ func TestIsolatedProfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newRuntime(spec)
+	initial := rt.revision
 	defer rt.close()
 	if rt.dbs["bad"] != nil || rt.dbs["good"] == nil {
 		t.Fatal("failed pool affected healthy profile")
@@ -182,16 +199,16 @@ func TestIsolatedProfiles(t *testing.T) {
 	rt.dbs["good"] = &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { calls.Add(1); return nil }})}
 	check := func(l profileList) {
 		t.Helper()
-		if len(l.Profiles) != 2 || l.Profiles[0].Available || !strings.Contains(l.Profiles[0].Reason, "TLS CA") || strings.Contains(l.Profiles[0].Reason, path) || !l.Profiles[1].Available || l.Profiles[1].Reason != "" {
+		if len(l.Profiles) != 2 || l.Profiles[0].Available || !strings.Contains(l.Profiles[0].Failure.Error(), "TLS CA") || strings.Contains(l.Profiles[0].Failure.Error(), path) || !l.Profiles[1].Available || l.Profiles[1].Failure != nil {
 			t.Fatal("incorrect availability")
 		}
 	}
 	check(rt.list(t.Context()))
-	if _, _, err := rt.execute(t.Context(), nil, statement{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "PROFILE_UNAVAILABLE") {
+	if _, _, err := rt.execute(t.Context(), nil, statement{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "MYSQL_TLS_FAILED") {
 		t.Fatal(err)
 	}
 	result, err := rt.reload(t.Context())
-	if err != nil || result.ConnectionVerified || len(result.Removed) != 0 || result.Revision != 2 {
+	if err != nil || result.ConnectionVerified || len(result.Removed) != 0 || result.Revision != initial+1 {
 		t.Fatal("partial reload failed", err)
 	}
 	check(result.profileList)
@@ -227,7 +244,48 @@ func TestProbeFailures(t *testing.T) {
 	defer cancel()
 	rt := databaseRuntime{spec: spec, dbs: dbs, revision: 1}
 	got := rt.list(ctx).Profiles
-	if got[0].Available || got[0].Reason == "" || strings.Contains(got[0].Reason, "private") || got[1].Available || !strings.Contains(got[1].Reason, "deadline") || !got[2].Available {
+	if got[0].Available || got[0].Failure == nil || strings.Contains(got[0].Failure.Error(), "private") || got[1].Available || !strings.Contains(got[1].Failure.Error(), "deadline") || !got[2].Available {
 		t.Error("ping isolation or redaction failed")
+	}
+}
+
+func TestReloadDrainsOutsideLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.yaml")
+	if err := os.WriteFile(path, []byte("databases:\n  new: {host: 127.0.0.1, port: 1, user: u, password: placeholder, database: d}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { return nil }})}
+	rt := databaseRuntime{revision: 1, spec: config.Config{YAMLPath: path, Profiles: map[string]config.Profile{"old": {}}}, dbs: map[string]*profilePool{"old": old}}
+	defer rt.close()
+	old.users.Add(1)
+	done := make(chan error, 1)
+	go func() { _, err := rt.reload(t.Context()); done <- err }()
+	select {
+	case err := <-done:
+		pending := rt.retiring.Load()
+		old.users.Done()
+		if err != nil || pending != 1 || rt.revision != 2 {
+			t.Fatal("reload", err)
+		}
+	case <-time.After(3 * time.Second):
+		old.users.Done()
+		t.Fatal("reload waited for the old request")
+	}
+	rt.cleanup.Wait()
+	if old.Ping() == nil {
+		t.Fatal("retired pool still open")
+	}
+}
+
+func TestRevisionAndRetirementLimit(t *testing.T) {
+	a, b := newRuntime(config.Config{}), newRuntime(config.Config{})
+	defer a.close()
+	defer b.close()
+	if a.revision <= 0 || a.revision >= 1<<53 || a.revision == b.revision {
+		t.Fatal("invalid process revisions")
+	}
+	a.retiring.Store(2)
+	if _, err := a.reload(t.Context()); err == nil || toolDiagnostic(err).Code != "RELOAD_BUSY" {
+		t.Fatal("unbounded retirement")
 	}
 }

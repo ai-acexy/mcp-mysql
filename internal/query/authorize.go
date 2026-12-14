@@ -1,9 +1,10 @@
 package query
 
 import (
-	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -12,14 +13,65 @@ import (
 	driver "github.com/pingcap/tidb/pkg/parser/test_driver"
 )
 
-type Object struct{ Database, Table string }
 type Plan struct {
 	Write, DDL bool
-	Tables     []Object
 }
 
-var denied = errors.New("PERMISSION_DENIED: statement or object is outside the permitted scope. Check the cached profile scope and stop.")
-var unsupported = errors.New("unsupported SQL syntax or session mode")
+type Rejection struct{ Code, Hint string }
+
+func (r *Rejection) Error() string { return r.Code + ": " + r.Hint }
+
+var denied = &Rejection{"PERMISSION_DENIED", "Statement or object is outside the permitted scope. Check the cached profile scope and stop."}
+var unsupported = &Rejection{"SQL_UNSUPPORTED", "Check SQL syntax and session mode."}
+var RevisionRequired = &Rejection{"REVISION_REQUIRED", "Use the latest profile revision for writes and DDL."}
+
+func missing(operation string) *Rejection {
+	return &Rejection{"PERMISSION_DENIED", "This statement requires " + operation + " permission on the selected profile. Stop and report the missing permission."}
+}
+
+// 只提前拒绝不依赖会话模式的明确错误。注释、CTE、复合权限等仍由完整 AST 授权。
+func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
+	if len(sql) == 0 || len(sql) > 64<<10 || !utf8.ValidString(sql) || strings.IndexByte(sql, 0) >= 0 {
+		return unsupported
+	}
+	text := strings.TrimSpace(sql)
+	end := strings.IndexAny(text, " \n\r\t")
+	if end <= 0 || end > 8 {
+		return nil
+	}
+	op := strings.ToUpper(text[:end])
+	switch op {
+	case "SELECT", "SHOW", "EXPLAIN", "DESC", "DESCRIBE":
+		if !p.Allow.Select {
+			return missing("SELECT")
+		}
+		return nil
+	case "INSERT", "REPLACE":
+		if !p.Allow.Insert {
+			return missing("INSERT")
+		}
+	case "DELETE":
+		if !p.Allow.Delete {
+			return missing("DELETE")
+		}
+	case "UPDATE":
+		if !p.Allow.Update {
+			return missing("UPDATE")
+		}
+	case "CREATE", "DROP", "ALTER", "TRUNCATE":
+		if !p.Allow.DDL {
+			return missing("DDL")
+		}
+	default:
+		return nil
+	}
+	if !hasRevision {
+		return RevisionRequired
+	}
+	return nil
+}
+
+var parsers = sync.Pool{New: func() any { return parser.New() }}
 
 func Check(sql, modes string) error {
 	_, err := Authorize(sql, modes, config.Profile{Database: "default", Databases: []string{"default"}, Allow: config.Permissions{Select: true}})
@@ -28,19 +80,30 @@ func Check(sql, modes string) error {
 
 func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, error) {
 	if err := preflight(sql, modes); err != nil {
-		return Plan{}, err
+		return Plan{}, &Rejection{"SQL_UNSUPPORTED", err.Error()}
 	}
 	mode, err := mysql.GetSQLMode(mysql.FormatSQLModeStr(modes))
 	if err != nil {
 		return Plan{}, unsupported
 	}
-	parser := parser.New()
+	// 每次独占解析器，遍历完成后才重置并归还。
+	parser := parsers.Get().(*parser.Parser)
+
 	parser.SetSQLMode(mode)
 	stmts, warnings, err := parser.ParseSQL(sql)
 	if err != nil || len(stmts) != 1 || len(warnings) != 0 {
 		return Plan{}, unsupported
 	}
-	v := &visitor{profile: p, db: p.Database, metadata: metadataSource(stmts[0])}
+	// 大语句或解析错误不复用。清空 AST 引用和输入文本后再归还。
+	if len(sql) <= 4096 {
+		defer func() {
+			clear(stmts)
+			parser.Reset()
+			_, _, _ = parser.ParseSQL("")
+			parsers.Put(parser)
+		}()
+	}
+	v := &visitor{profile: p, metadata: metadataSource(stmts[0])}
 	a := p.Allow
 	switch n := stmts[0].(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
@@ -72,12 +135,10 @@ func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, err
 	case *ast.CreateTableStmt:
 		v.plan.DDL = true
 		v.require(v.permitted(a.DDL, "DDL") && n.TemporaryKeyword == ast.TemporaryNone && n.ReferTable == nil && n.Select == nil && n.Partition == nil)
-		v.creating = n.Table
+
 		for _, opt := range n.Options {
 			switch opt.Tp {
-			case ast.TableOptionEngine:
-				v.require(strings.EqualFold(opt.StrValue, "innodb"))
-			case ast.TableOptionCharset, ast.TableOptionCollate, ast.TableOptionComment:
+			case ast.TableOptionEngine, ast.TableOptionCharset, ast.TableOptionCollate, ast.TableOptionComment:
 			default:
 				return Plan{}, unsupported
 			}
@@ -108,29 +169,32 @@ func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, err
 	}
 	if _, ok := stmts[0].Accept(v); !ok || v.invalid {
 		if v.missing != "" {
-			return Plan{}, errors.New("PERMISSION_DENIED: this statement requires " + v.missing + " permission on the selected profile. Stop and report the missing permission.")
+			return Plan{}, missing(v.missing)
 		}
 		return Plan{}, denied
+	}
+	if v.markers != len(params) {
+		return Plan{}, &Rejection{"INVALID_PARAMS", "Supply one string parameter per placeholder in SQL order."}
 	}
 	if v.metadata != nil {
 		if err := v.metadata.validate(p, params); err != nil {
 			return Plan{}, err
 		}
 	}
-	if v.plan.Write && len(v.plan.Tables) == 0 {
+	if v.plan.Write && !v.hasTable {
 		return Plan{}, denied
 	}
 	return v.plan, nil
 }
 
 type visitor struct {
+	markers  int
 	metadata *metadataQuery
 	profile  config.Profile
 	plan     Plan
 	invalid  bool
 	missing  string
-	db       string
-	creating *ast.TableName
+	hasTable bool
 	ctes     []string
 	scopes   []int
 }
@@ -151,33 +215,20 @@ func (v *visitor) schema(db string) { v.require(db == "" || slices.Contains(v.pr
 func (v *visitor) show(n *ast.ShowStmt) {
 	v.require(v.permitted(v.profile.Allow.Select, "SELECT") && n.Where == nil)
 	switch n.Tp {
-	case ast.ShowTables, ast.ShowTableStatus, ast.ShowColumns, ast.ShowIndex:
+	case ast.ShowTables, ast.ShowTableStatus, ast.ShowColumns, ast.ShowIndex, ast.ShowCreateTable:
 	default:
 		v.invalid = true
 	}
 	v.schema(n.DBName)
-	if n.DBName != "" {
-		v.db = n.DBName
-	}
+
 	if n.Table != nil {
 		v.table(n.Table)
 	}
 }
 func (v *visitor) table(t *ast.TableName) {
-	db := t.Schema.O
-	v.schema(db)
-	if db == "" {
-		if slices.Contains(v.ctes, t.Name.O) {
-			return
-		}
-		db = v.db
-	}
-	if t == v.creating {
-		return
-	}
-	obj := Object{db, t.Name.O}
-	if !slices.Contains(v.plan.Tables, obj) {
-		v.plan.Tables = append(v.plan.Tables, obj)
+	v.schema(t.Schema.O)
+	if v.plan.Write && (t.Schema.O != "" || !slices.Contains(v.ctes, t.Name.O)) {
+		v.hasTable = true
 	}
 }
 
@@ -208,6 +259,7 @@ func (v *visitor) Enter(node ast.Node) (ast.Node, bool) {
 			v.ctes = append(v.ctes, n.Name.O)
 		}
 	case *driver.ParamMarkerExpr:
+		v.markers++
 		if v.metadata != nil {
 			v.metadata.offsets = append(v.metadata.offsets, n.Offset)
 		}

@@ -58,7 +58,7 @@ All token holders can trigger reload. Restart the MCP server after changing tran
 | Tool | Arguments | When to call |
 | --- | --- | --- |
 | `list_database_profiles` | `{}` | Check status on first use, after a connection error, after `CONFIGURATION_CHANGED` or when the user requests status. |
-| `sql_execute` | Required `profile` and `sql`, optional `params` and `revision` | Check the target and permissions, then execute one statement. Use the exact `profiles[].name` and top-level `revision` from the latest successful list or reload. |
+| `sql_execute` | Required `profile` and `sql`, plus `revision` for writes and DDL. Optional `params`. | Check the target and permissions, then execute one statement. Use the exact `profiles[].name` and top-level `revision` from the latest successful list or reload. |
 | `reload_database` | `{}`, YAML only | On request, reload YAML to add, remove or update profiles and rebuild connections as needed. The caller cannot supply a path, credentials or permissions. |
 
 For example, rename `dev` to `staging` in the YAML above and keep `prod`. The first successful reload can return the following result.
@@ -68,7 +68,7 @@ For example, rename `dev` to `staging` in the YAML above and keep `prod`. The fi
   "revision": 2,
   "reloadSupported": true,
   "profiles": [
-    {"name": "prod", "available": false, "reason": "ping: connection refused; check the host, port and listener", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
+    {"name": "prod", "available": false, "error": {"layer": "SSH", "code": "SSH_AUTH_FAILED", "message": "SSH authentication failed.", "hint": "Check the SSH username, authorized keys and authentication methods."}, "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
     {"name": "staging", "available": true, "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
   ],
   "added": ["staging"],
@@ -80,13 +80,13 @@ For example, rename `dev` to `staging` in the YAML above and keep `prod`. The fi
 }
 ```
 
-Replace the cached list with `profiles` directly. Each process starts at revision 1. Every successful reload increments it, even with no changes. Omitting `revision` skips stale configuration detection. Reload waits for in-flight operations before switching. Invalid configuration or authorization settings leave the previous configuration active.
+Replace the cached list with `profiles` directly. Each process starts at a random positive revision. The example numbers are illustrative. Every successful reload increments it, even with no changes. Reads may omit `revision`, which skips stale configuration detection. Writes and DDL require the current revision. New requests use the new configuration immediately after the switch. In-flight requests finish under their original permissions before retired pools close. Invalid configuration or authorization settings leave the previous configuration active. Reload returns without waiting for old pools to drain. If the response times out or is lost, call `list_database_profiles` to confirm the active revision before continuing.
 
 Tool registration does not require database connectivity. Reuse the latest list and revision across statements and known profiles. Syntax errors and permission denials do not require another list call.
 
-Each pool caches successful and failed health checks for 30 seconds. Concurrent list calls share a pending probe. Idle pings refresh the cache. Expiry does not trigger a list call. Listing probes uncached visible profiles in parallel with a shared three-second timeout. A reload always probes visible pools again. A profile with no usable pool or a failed ping returns `available: false` and a sanitized `reason`. Other profiles stay usable. Reload sets `connectionVerified` to true only if all visible profiles pass. A ping checks connectivity at that moment, without testing SQL permissions.
+Each pool caches successful and failed health checks for 30 seconds. Concurrent list calls share a pending probe. Idle pings refresh the cache. Expiry does not trigger a list call. Listing probes uncached visible profiles in parallel using each profile’s `connectTimeout` when no connection is idle, or three seconds when an idle connection exists. Successful SQL refreshes health. Connection failures and failed idle pings invalidate it. A reload always probes visible pools again. A profile with no usable pool or a failed ping returns `available: false` and a sanitized `error`. Other profiles stay usable. Reload sets `connectionVerified` to true only if all visible profiles pass. When `status` is `unknown`, `available: false` means the check was inconclusive. Check again later. A ping checks connectivity at that moment, without testing SQL permissions.
 
-A valid reload takes effect even if all profiles are unavailable. No failed profile falls back to previous credentials. After an outage, allow up to 30 seconds for a cached failure to expire before checking status again. For `PROFILE_UNAVAILABLE` during pool setup, correct the files or credentials and reload YAML or restart the server.
+A valid reload takes effect even if all profiles are unavailable. No failed profile falls back to previous credentials. After an outage, allow up to 30 seconds for a cached failure to expire before checking status again. For a pool setup error, correct the files or credentials and reload YAML or restart the server.
 
 ## Multiple connections and databases
 
@@ -139,6 +139,7 @@ Assume development and production each have a `purchases` table. Ask the assista
 
 ```sql
 SHOW INDEX FROM purchases;
+SHOW CREATE TABLE purchases;
 ```
 
 ### Join databases on the production server
@@ -180,7 +181,7 @@ Disable all five to hide a profile. At least one profile must remain enabled. Co
 | `CREATE TABLE`, `CREATE INDEX`, `DROP INDEX`, `ALTER TABLE … ADD COLUMN` | DDL |
 | `DROP TABLE`, `TRUNCATE TABLE`, `ALTER TABLE … DROP COLUMN` | DDL + DELETE |
 
-**Check before writing.** The server checks InnoDB base tables and needs read access even for writes. DML also requires visible direct `TRIGGER` privileges and rejects detected triggers or related foreign keys. Role-only grants may be insufficient. Keep least-privilege accounts and leave writes off if these checks cannot be met safely. DDL may commit implicitly. Never automatically retry an operation with an unknown commit outcome.
+**Access scope** — MCP checks direct database references, operation permissions and parameter counts locally. Tables and views in allowed databases are eligible without per-table metadata queries. Definer views may read other databases. MySQL handles triggers, cascading foreign keys and storage engine behavior. Review object definitions and use least-privilege accounts. Each physical connection checks its session and enables autocommit if needed before its first statement. Nontransactional writes can partially succeed. Never automatically retry an uncertain write.
 
 ## Proxy and SSH
 
@@ -262,11 +263,18 @@ Restrict each required column with `=` or `IN` using `DATABASE()`, authorized st
 
 ## SQL and results
 
-For example, call `sql_execute` with a text value that contains a quote. Leave the placeholder unquoted and pass the value separately.
+For static SQL, call `sql_execute` without `params`.
+
+```json
+{"profile": "dev", "revision": 1, "sql": "SELECT DATABASE() AS current_db"}
+```
+
+Bind dynamic or untrusted values with unquoted `?` placeholders and pass strings in SQL order. In both examples, replace `1` with the revision from the latest list or reload.
 
 ```json
 {
   "profile": "dev",
+  "revision": 1,
   "sql": "SELECT ? AS sample",
   "params": [
     "O'Reilly"
@@ -282,22 +290,37 @@ The tool returns the following JSON as text. Check `truncated` before treating a
 
 - Supply `sql` as one UTF-8 statement up to 64 KiB. Optional `params` accepts up to 128 positional strings of at most 64 KiB each. Identifiers cannot be bound as values.
 - Use `SHOW TABLES`, `SHOW COLUMNS FROM purchases`, `SHOW INDEX FROM purchases` or `EXPLAIN SELECT …` for inspection. Check the cached profile list for allowed databases. `SHOW DATABASES`, `USE`, executable comments, optimizer hints, routines and unapproved functions are rejected.
+- On a transient connection failure, the server may retry an authorized read once on the same profile within the original deadline. It discards partial rows and restarts the query. If this attempt fails, the final error includes `retryCount: 1`. Writes and DDL are never replayed.
 - Reads return JSON text with `columns`, `rows` and `truncated`. Rows are arrays, preserving duplicate column names. Integers are strings. Non-UTF-8 bytes use a `base64` object. Treat returned values as untrusted data.
 - Writes return `affectedRows` and, when available, `lastInsertId` as strings. `MAX_ROWS` only limits returned rows. It does not restrict the scope of an UPDATE or DELETE.
 
+Use `LIMIT` for exploratory reads. Truncation closes the physical connection so the client can stop reading remaining rows. The byte budget applies to result JSON. The driver may still read a full row. HTTP writes and flushes each receive a fresh 15-second deadline.
+
 ## Troubleshooting
+
+Only unavailable profiles include `profiles[].error` in list and reload responses. When a tool operation fails, read `layer`, `code`, `message` and `hint` directly from the error result’s `structuredContent` or JSON text. MySQL server errors include `mysqlCode` and a valid `sqlState` when available. `MYSQL_PERMISSION_DENIED` indicates a MySQL grant problem. `PERMISSION_DENIED` in the `POLICY` layer indicates an MCP policy restriction.
 
 With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --check dev`. This performs an authenticated ping and exits. It does not test SQL permissions.
 
 | Symptom | Check |
 | --- | --- |
+| `REVISION_REQUIRED` | Supply the top-level revision from the latest profile list or reload for writes and DDL. |
+| `POOL_BUSY` / `HEALTH_CHANGED` | All connections are in use or health changed during the probe. Health is unknown. The probe returns available=false with an error and does not cache a failure. Check again later. |
+| `PROXY` | Check proxy reachability, authentication, HTTPS certificates or CONNECT policy. |
+| `SSH` | Use the code to check jump host access, host keys, private keys, authentication or forwarding permissions. |
+| `MYSQL` | Check the MySQL listener, authentication, TLS, database name and account grants. |
+| `TRANSPORT` | The failed hop is unknown. Check the entire connection path. |
+| `QUERY_TIMEOUT` | Inspect query cost and lock waits. |
+| `INVALID_PARAMS` | Check parameter count, order and size. Quoted or commented question marks do not count. |
+| `outcomeUnknown: true` / `OUTCOME_UNKNOWN` | Verify the write outcome before any retry. |
+| HTTP 429 | Up to 32 authenticated requests can run concurrently. Respect Retry-After. |
 | `CONFIGURATION_CHANGED` | List profiles again and confirm the target. Never automatically retry a write with an unknown outcome. |
-| `PERMISSION_DENIED` | Stop. Check the profile, operation, object restrictions and MySQL grants. |
-| `RELOAD_BUSY` / `RELOAD_FAILED` | Another reload is running, or file validation failed. Check the cause and active revision. |
+| `PERMISSION_DENIED` | Stop. Check the MCP profile, database scope and allowed operations. |
+| `RELOAD_BUSY` / `RELOAD_FAILED` | Check for another reload, two batches of draining pools or invalid configuration. Check the cause and active revision. |
 | `RESTART_REQUIRED` | Restart the server after changing transport or HTTP settings. |
 | MySQL 1045 / 3159 | Check authentication and allowed hosts for 1045. Check secure transport requirements for 3159. |
 | A profile is missing | Check the active configuration, permissions and HTTP profile list. Reload YAML or restart after environment changes. |
-| Ping works, query fails | Check the MySQL 8.x session, `utf8mb4`, exact database spelling, InnoDB table type and metadata visibility. |
+| Ping works, query fails | Check the MySQL 8.x session, `utf8mb4`, exact database spelling, object existence and MySQL grants. |
 | TLS error through SSH | Verify the database CA and `TLS_SERVER_NAME` against the MySQL certificate, independently of the SSH host key. |
 | HTTP 401 / 403 / 404 | Check the bearer token, exact Origin, then Host, port and path. |
 
@@ -361,11 +384,11 @@ Environment flags are independent. A YAML list replaces the defaults. To keep re
 
 | Suffix | YAML | Default | Meaning |
 | --- | --- | --- | --- |
-| `CONNECT_TIMEOUT` | `limits.connectTimeout` | `8s` | Dial timeout. |
-| `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | Includes waiting for a connection and reading results. |
-| `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | Maximum open connections per pool. |
-| `MAX_ROWS` | `limits.maxRows` | `500` | Maximum returned rows. |
-| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. |
+| `CONNECT_TIMEOUT` | `limits.connectTimeout` | `8s` | Dial timeout. Maximum 2m. |
+| `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | Includes waiting for a connection and reading results. Maximum 30m. |
+| `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | Maximum open connections per pool. Maximum 128. |
+| `MAX_ROWS` | `limits.maxRows` | `500` | Maximum returned rows. Maximum 100000. |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. Maximum 33554432 (32 MiB). |
 
 Each established connection sends a MySQL protocol ping after 30 seconds in the idle pool and repeats every 30 seconds while idle. It pauses during use. A failed ping or a three-second timeout closes the connection without reconnecting. Keepalive does not extend the two-minute idle limit or the 15-minute connection lifetime.
 

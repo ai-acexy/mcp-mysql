@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,7 +39,7 @@ func New(p config.Profile) (Dial, error) {
 		if p.Proxy.PasswordEnv != "" {
 			password = p.Proxy.Password()
 			if password == "" {
-				return nil, errors.New("proxy password environment variable is empty")
+				return nil, failed("PROXY_AUTH_FAILED", errors.New("proxy password environment variable is empty"))
 			}
 		}
 		pr := *p.Proxy
@@ -49,21 +50,32 @@ func New(p config.Profile) (Dial, error) {
 			}
 			s, err := proxy.SOCKS5("tcp", pr.Address, auth, d)
 			if err != nil {
-				return nil, fmt.Errorf("configure SOCKS5: %w", err)
+				return nil, failed("PROXY_CONNECTION_FAILED", fmt.Errorf("configure SOCKS5: %w", err))
 			}
 			ctxDialer, ok := s.(proxy.ContextDialer)
 			if !ok {
-				return nil, errors.New("SOCKS5 dialer must support cancellation")
+				return nil, failed("PROXY_CONNECTION_FAILED", errors.New("SOCKS5 dialer must support cancellation"))
 			}
 			next = ctxDialer.DialContext
 		} else {
 			next = httpConnect(d, pr, password)
 		}
 	}
+	if p.Proxy != nil {
+		next = classifyDial(next, "PROXY")
+	} else if p.SSH != nil {
+		next = classifyDial(next, "SSH")
+	} else {
+		next = classifyDial(next, "MYSQL")
+	}
 	if p.SSH == nil {
 		return next, nil
 	}
-	return sshDial(next, *p.SSH)
+	dial, err := sshDial(next, *p.SSH)
+	if err != nil {
+		return nil, err
+	}
+	return classifyDial(dial, "SSH"), nil
 }
 
 func httpConnect(d *net.Dialer, p config.Proxy, password string) Dial {
@@ -93,7 +105,7 @@ func httpConnect(d *net.Dialer, p config.Proxy, password string) Dial {
 			}
 			t := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 			if err := t.HandshakeContext(ctx); err != nil {
-				return nil, fmt.Errorf("HTTPS proxy TLS: %w", err)
+				return nil, failed("PROXY_TLS_FAILED", fmt.Errorf("HTTPS proxy TLS: %w", err))
 			}
 			wire = t
 		}
@@ -112,7 +124,11 @@ func httpConnect(d *net.Dialer, p config.Proxy, password string) Dial {
 			return nil, fmt.Errorf("read CONNECT response: %w", err)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("CONNECT rejected: HTTP %d", resp.StatusCode)
+			code := "PROXY_CONNECT_REJECTED"
+			if resp.StatusCode == http.StatusProxyAuthRequired {
+				code = "PROXY_AUTH_FAILED"
+			}
+			return nil, failed(code, fmt.Errorf("CONNECT rejected: HTTP %d", resp.StatusCode))
 		}
 		// Preserve bytes already buffered (MySQL often sends the greeting immediately).
 		// Read the buffered prefix before switching back to the unlimited connection.
@@ -141,13 +157,14 @@ func (c *prefixedConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
 
 type ownedSSHConn struct {
 	net.Conn
+	raw    net.Conn
 	client *ssh.Client
 	once   sync.Once
 }
 
 func (c *ownedSSHConn) Close() error {
 	var err error
-	c.once.Do(func() { err = c.client.Close() })
+	c.once.Do(func() { c.raw.SetDeadline(time.Now()); err = c.client.Close() })
 	return err
 }
 
@@ -160,32 +177,39 @@ func sshDial(upstream Dial, s config.SSH) (Dial, error) {
 		var err error
 		checkHost, err = knownhosts.New(s.KnownHosts)
 		if err != nil {
-			return nil, fmt.Errorf("load SSH known_hosts: %w", err)
+			return nil, failed("SSH_HOST_KEY_FAILED", fmt.Errorf("load SSH known_hosts: %w", err))
 		}
+	}
+	verify := checkHost
+	checkHost = func(host string, remote net.Addr, key ssh.PublicKey) error {
+		if err := verify(host, remote, key); err != nil {
+			return failed("SSH_HOST_KEY_FAILED", err)
+		}
+		return nil
 	}
 	var signer ssh.Signer
 	var agentPath string
 	if s.Agent {
 		agentPath = os.Getenv("SSH_AUTH_SOCK")
 		if agentPath == "" {
-			return nil, errors.New("SSH agent requested but SSH_AUTH_SOCK is empty")
+			return nil, failed("SSH_AGENT_FAILED", errors.New("SSH agent requested but SSH_AUTH_SOCK is empty"))
 		}
 	} else {
 		key, err := os.ReadFile(s.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("read SSH key: %w", err)
+			return nil, failed("SSH_KEY_INVALID", fmt.Errorf("read SSH key: %w", err))
 		}
 		if s.KeyPassphraseEnv != "" {
 			passphrase := s.Passphrase()
 			if passphrase == "" {
-				return nil, errors.New("SSH key passphrase environment variable is empty")
+				return nil, failed("SSH_KEY_INVALID", errors.New("SSH key passphrase environment variable is empty"))
 			}
 			signer, err = ssh.ParsePrivateKeyWithPassphrase(key, []byte(passphrase))
 		} else {
 			signer, err = ssh.ParsePrivateKey(key)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("parse SSH key: %w", err)
+			return nil, failed("SSH_KEY_INVALID", fmt.Errorf("parse SSH key: %w", err))
 		}
 	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -196,7 +220,7 @@ func sshDial(upstream Dial, s config.SSH) (Dial, error) {
 		if agentPath != "" {
 			agentConn, err := (&net.Dialer{}).DialContext(ctx, "unix", agentPath)
 			if err != nil {
-				return nil, fmt.Errorf("connect SSH agent: %w", err)
+				return nil, failed("SSH_AGENT_FAILED", fmt.Errorf("connect SSH agent: %w", err))
 			}
 			defer agentConn.Close()
 			if deadline, ok := ctx.Deadline(); ok {
@@ -227,13 +251,17 @@ func sshDial(upstream Dial, s config.SSH) (Dial, error) {
 		}
 		c, channels, requests, err := ssh.NewClientConn(raw, s.Address, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("SSH handshake: %w", err)
+			code := "SSH_HANDSHAKE_FAILED"
+			if strings.HasPrefix(err.Error(), "ssh: handshake failed: ssh: unable to authenticate,") {
+				code = "SSH_AUTH_FAILED"
+			}
+			return nil, failed(code, fmt.Errorf("SSH handshake: %w", err))
 		}
 		client := ssh.NewClient(c, channels, requests)
 		channel, err := client.DialContext(ctx, "tcp", address)
 		if err != nil {
 			client.Close()
-			return nil, fmt.Errorf("open SSH forwarding channel: %w", err)
+			return nil, failed("SSH_FORWARD_FAILED", fmt.Errorf("open SSH forwarding channel: %w", err))
 		}
 		if err := raw.SetDeadline(time.Time{}); err != nil {
 			client.Close()
@@ -244,6 +272,6 @@ func sshDial(upstream Dial, s config.SSH) (Dial, error) {
 			return nil, ctx.Err()
 		}
 		ok = true
-		return &ownedSSHConn{Conn: channel, client: client}, nil
+		return &ownedSSHConn{Conn: channel, client: client, raw: raw}, nil
 	}, nil
 }

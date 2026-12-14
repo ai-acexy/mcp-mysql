@@ -427,6 +427,11 @@ func TestRouteMatrix(t *testing.T) {
 				if err == nil || c != nil {
 					t.Fatal("failed hop was not rejected")
 				}
+				want := map[string]string{"bad-host": "SSH_HOST_KEY_FAILED", "bad-user": "SSH_AUTH_FAILED", "wrong-target": "SSH_FORWARD_FAILED", "socks5": "PROXY_AUTH_FAILED", "https-connect": "PROXY_AUTH_FAILED", "wrong-hostname": "PROXY_TLS_FAILED", "refused-proxy": "PROXY_CONNECT_REJECTED", "proxy-before-ssh": "PROXY_AUTH_FAILED", "ssh-after-proxy": "SSH_HOST_KEY_FAILED"}
+				var failureInfo *Failure
+				if !errors.As(err, &failureInfo) || failureInfo.Code != want[failure] {
+					t.Errorf("expected %s, got %#v", want[failure], failureInfo)
+				}
 				if failure == "ssh-after-proxy" && (proxyHits.Load() != 1 || !strings.Contains(err.Error(), "SSH handshake")) {
 					t.Fatal("expected SSH failure after proxy forwarding", err)
 				}
@@ -500,5 +505,31 @@ func TestMissingKnownHosts(t *testing.T) {
 	_, err := sshDial(nil, config.SSH{KnownHosts: filepath.Join(t.TempDir(), "missing")})
 	if err == nil || !strings.Contains(err.Error(), "load SSH known_hosts") {
 		t.Fatal("missing host file must not disable verification", err)
+	}
+}
+
+func TestCloseStalledSSHStream(t *testing.T) {
+	target := listenOnce(t, "tcp", "127.0.0.1:0", func(c net.Conn) { io.Copy(io.Discard, c) })
+	p := config.Profile{Address: target, SSH: testJump(t, target, "key", new(atomic.Int32))}
+	dial, err := New(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c, err := dial(ctx, "tcp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := c.Read(make([]byte, 1)); done <- err }()
+	c.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("unexpected read")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SSH read still blocked")
 	}
 }

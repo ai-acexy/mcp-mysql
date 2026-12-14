@@ -14,6 +14,31 @@ import (
 	"time"
 )
 
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (r *deadlineRecorder) SetWriteDeadline(d time.Time) error {
+	r.deadlines = append(r.deadlines, d)
+	return nil
+}
+func TestStreamDeadline(t *testing.T) {
+	r := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	w := streamWriter{r}
+	w.WriteHeader(200)
+	w.Write([]byte("event"))
+	w.Flush()
+	if len(r.deadlines) != 6 || !r.Flushed {
+		t.Fatal("stream deadline not refreshed")
+	}
+	for i := 0; i < len(r.deadlines); i += 2 {
+		if !r.deadlines[i].After(time.Now()) || !r.deadlines[i+1].IsZero() {
+			t.Fatal("write deadline must only cover active output")
+		}
+	}
+}
+
 func TestHTTPBoundary(t *testing.T) {
 	h := &config.HTTP{Address: "127.0.0.1:8080", Path: "/mcp", Token: "placeholder"}
 	handler := protected(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
@@ -144,4 +169,24 @@ func TestTransports(t *testing.T) {
 	ts.Start()
 	defer ts.Close()
 	check(&mcp.StreamableClientTransport{Endpoint: ts.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer{}}})
+}
+
+func TestHTTPBackpressure(t *testing.T) {
+	h := &config.HTTP{Address: "127.0.0.1:8080", Path: "/mcp", Token: "placeholder"}
+	req := httptest.NewRequest("POST", "http://"+h.Address+h.Path, nil)
+	req.Header.Set("Authorization", "Bearer placeholder")
+	var handler http.Handler
+	depth := 0
+	handler = protected(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		depth++
+		if depth > maxHTTPRequests {
+			t.Fatal("limit ignored")
+		}
+		handler.ServeHTTP(w, req.Clone(t.Context()))
+	}))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if depth != maxHTTPRequests || w.Code != http.StatusTooManyRequests {
+		t.Fatal(depth, w.Code)
+	}
 }

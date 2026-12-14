@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
-	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
@@ -17,51 +19,61 @@ import (
 type databaseRuntime struct {
 	mu         sync.RWMutex
 	reloadMu   sync.Mutex
+	retiring   atomic.Int32
+	cleanup    sync.WaitGroup
 	spec       config.Config
 	dbs        map[string]*profilePool
-	poolErrors map[string]error
+	poolErrors map[string]*diagnostic
 	revision   int
 }
 
 func newRuntime(spec config.Config) *databaseRuntime {
-	rt := &databaseRuntime{spec: spec, dbs: map[string]*profilePool{}, poolErrors: map[string]error{}, revision: 1}
+	// 保留 52 位随机起点，为 JSON 安全整数范围内的递增留出余量。
+	var seed [8]byte
+	rand.Read(seed[:])
+	initial := int(binary.BigEndian.Uint64(seed[:])>>12) + 1
+	rt := &databaseRuntime{spec: spec, dbs: map[string]*profilePool{}, poolErrors: map[string]*diagnostic{}, revision: initial}
 	for name, p := range spec.Profiles {
 		// 可见范围以配置为准，单个连接池失败不能阻止注册和后续重载。
 		if db, err := pool(p); err == nil {
 			rt.dbs[name] = db
 		} else {
-			rt.poolErrors[name] = poolError(p, err)
+			rt.poolErrors[name] = poolError(err)
 		}
 	}
 	return rt
 }
 
-func (rt *databaseRuntime) unavailable(name string) error {
+func (rt *databaseRuntime) unavailable(name string) *diagnostic {
 	if err := rt.poolErrors[name]; err != nil {
 		return err
 	}
-	return errors.New("PROFILE_UNAVAILABLE: connection pool is unavailable.")
+	return problem("POOL", "PROFILE_UNAVAILABLE", "Connection pool unavailable.", "Check the profile configuration.")
 }
 
 func (rt *databaseRuntime) close() {
 	rt.reloadMu.Lock()
 	defer rt.reloadMu.Unlock()
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	for _, db := range rt.dbs {
+	old := rt.dbs
+	rt.dbs = nil
+	rt.mu.Unlock()
+	defer rt.cleanup.Wait()
+	for _, db := range old {
+		db.users.Wait()
 		db.Close()
 	}
-	rt.dbs = nil
 }
 
 type profileInfo struct {
-	Available       bool     `json:"available"`
-	Reason          string   `json:"reason,omitempty"`
-	Name            string   `json:"name"`
-	Description     string   `json:"description,omitempty"`
-	Databases       []string `json:"databases"`
-	DefaultDatabase string   `json:"defaultDatabase"`
-	Permissions     []string `json:"permissions"`
+	Status          string      `json:"status,omitempty"`
+	Available       bool        `json:"available"`
+	Failure         *diagnostic `json:"error,omitempty"`
+	Name            string      `json:"name"`
+	Description     string      `json:"description,omitempty"`
+	Databases       []string    `json:"databases"`
+	DefaultDatabase string      `json:"defaultDatabase"`
+	Permissions     []string    `json:"permissions"`
 }
 
 type profileList struct {
@@ -72,17 +84,21 @@ type profileList struct {
 
 func (rt *databaseRuntime) list(ctx context.Context) profileList {
 	rt.mu.RLock()
-	defer rt.mu.RUnlock()
-	return rt.probeProfiles(ctx, false)
+	snapshot := databaseRuntime{spec: rt.spec, dbs: rt.dbs, poolErrors: rt.poolErrors, revision: rt.revision}
+	for _, db := range snapshot.dbs {
+		db.users.Add(1)
+		defer db.users.Done()
+	}
+	rt.mu.RUnlock()
+	return snapshot.probeProfiles(ctx, false)
 }
 
 var errProbeTimeout = errors.New("profile probe timeout")
 
-// 只探测已经按 HTTP 范围和权限筛选的连接。所有探测共享超时，按别名稳定返回。
+// 只探测已经按 HTTP 范围和权限筛选的连接。每个池单独计时，按别名稳定返回。
 func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profileList {
 	spec := rt.spec
-	ctx, cancel := context.WithTimeoutCause(ctx, 3*time.Second, errProbeTimeout)
-	defer cancel()
+
 	out := profileList{Revision: rt.revision, ReloadSupported: spec.YAMLPath != "", Profiles: make([]profileInfo, len(spec.Profiles))}
 	var probes sync.WaitGroup
 	for i, name := range slices.Sorted(maps.Keys(spec.Profiles)) {
@@ -91,12 +107,21 @@ func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profil
 		*info = profileInfo{Name: name, Description: p.Description, Databases: p.Databases, DefaultDatabase: p.Database, Permissions: p.Allow.Names()}
 		db := rt.dbs[name]
 		if db == nil {
-			info.Reason = rt.unavailable(name).Error()
+			info.Failure = rt.unavailable(name)
 			continue
 		}
 		probes.Go(func() {
-			info.Reason = db.probe(ctx, force)
-			info.Available = info.Reason == ""
+			timeout := p.ConnectTimeout
+			if timeout <= 0 || db.Stats().Idle > 0 {
+				timeout = 3 * time.Second
+			}
+			probeCtx, cancel := context.WithTimeoutCause(ctx, timeout, errProbeTimeout)
+			defer cancel()
+			info.Failure = db.probe(probeCtx, force)
+			info.Available = info.Failure == nil
+			if info.Failure == poolBusy || info.Failure == healthChanged || ctx.Err() != nil && info.Failure != nil {
+				info.Status = "unknown"
+			}
 		})
 	}
 	probes.Wait()
@@ -115,26 +140,29 @@ type reloadResult struct {
 
 func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 	if !rt.reloadMu.TryLock() {
-		return reloadResult{}, errors.New("RELOAD_BUSY: another reload is in progress")
+		return reloadResult{}, problem("CONFIG", "RELOAD_BUSY", "Another reload is in progress.", "Wait for it to finish.")
 	}
 	defer rt.reloadMu.Unlock()
+	if rt.retiring.Load() >= 2 {
+		return reloadResult{}, problem("CONFIG", "RELOAD_BUSY", "Previous pools are still draining.", "Check the active revision and retry later.")
+	}
 	if err := ctx.Err(); err != nil {
 		return reloadResult{}, err
 	}
 	// 只有重载会写入配置。先准备候选池，切换前不影响旧配置上的查询。
 	if rt.dbs == nil {
-		return reloadResult{}, errors.New("RELOAD_FAILED: server is stopping")
+		return reloadResult{}, problem("CONFIG", "RELOAD_FAILED", "Server is stopping.", "Reconnect before continuing.")
 	}
 	spec, err := config.LoadYAML(rt.spec.YAMLPath)
 	if err != nil {
-		return reloadResult{}, fmt.Errorf("RELOAD_FAILED: %w. Previous configuration remains active.", err)
+		return reloadResult{}, problem("CONFIG", "RELOAD_FAILED", "Previous configuration remains active.", err.Error())
 	}
 	if !reflect.DeepEqual(spec.HTTP, rt.spec.HTTP) {
-		return reloadResult{}, errors.New("RESTART_REQUIRED: transport or HTTP settings changed. Previous configuration remains active.")
+		return reloadResult{}, problem("CONFIG", "RESTART_REQUIRED", "Previous configuration remains active.", "Restart after transport or HTTP changes.")
 	}
 	out := reloadResult{Added: []string{}, Updated: []string{}, Removed: []string{}, Unchanged: []string{}, NextAction: "Use the returned profiles and revision directly for sql_execute. If the target is missing or unavailable, report it without switching profiles."}
 	next := map[string]*profilePool{}
-	candidate := databaseRuntime{spec: spec, dbs: next, poolErrors: map[string]error{}, revision: rt.revision + 1}
+	candidate := databaseRuntime{spec: spec, dbs: next, poolErrors: map[string]*diagnostic{}, revision: rt.revision + 1}
 	var created []*profilePool
 	defer func() {
 		for _, db := range created {
@@ -160,7 +188,7 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 		}
 		db, err := pool(p)
 		if err != nil {
-			candidate.poolErrors[name] = poolError(p, err)
+			candidate.poolErrors[name] = poolError(err)
 			continue
 		}
 		created = append(created, db)
@@ -175,10 +203,10 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 			break
 		}
 	}
-	// 等待正在执行的语句完成，避免旧授权与新连接池交叉使用。
+	// 原子切换后新请求直接使用新配置。旧请求持有原池引用，在锁外等待其完成。
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	if err := ctx.Err(); err != nil {
+		rt.mu.Unlock()
 		return reloadResult{}, err
 	}
 	old := rt.dbs
@@ -191,10 +219,23 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 	rt.revision, rt.poolErrors = candidate.revision, candidate.poolErrors
 
 	created = nil
+	rt.mu.Unlock()
+	// 每批只保留被替换的池，切换后不再有新引用进入。
+	var retired []*profilePool
 	for name, db := range old {
 		if next[name] != db {
-			db.Close()
+			retired = append(retired, db)
 		}
+	}
+	if len(retired) > 0 {
+		rt.retiring.Add(1)
+		rt.cleanup.Go(func() {
+			defer rt.retiring.Add(-1)
+			for _, db := range retired {
+				db.users.Wait()
+				db.Close()
+			}
+		})
 	}
 	slices.Sort(out.Removed)
 	return out, nil
@@ -202,30 +243,50 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 
 func (rt *databaseRuntime) execute(ctx context.Context, _ *mcp.CallToolRequest, input statement) (*mcp.CallToolResult, any, error) {
 	rt.mu.RLock()
-	defer rt.mu.RUnlock()
 	p, ok := rt.spec.Profiles[input.Profile]
 	if !ok {
-		return nil, nil, errors.New("PERMISSION_DENIED: profile is unavailable or access is denied. Stop and report the denied target.")
+		rt.mu.RUnlock()
+		return nil, nil, problem("POLICY", "PERMISSION_DENIED", "Profile unavailable or access denied.", "Stop and report the denied target.")
 	}
 	if input.Revision != nil && *input.Revision != rt.revision {
-		return nil, nil, errors.New("CONFIGURATION_CHANGED: call list_database_profiles and confirm the target before executing SQL.")
+		rt.mu.RUnlock()
+		return nil, nil, problem("CONFIG", "CONFIGURATION_CHANGED", "Profile configuration changed.", "Call list_database_profiles and confirm the target before executing SQL.")
 	}
-	if rt.dbs[input.Profile] == nil {
-		return nil, nil, rt.unavailable(input.Profile)
+	db := rt.dbs[input.Profile]
+	if db == nil {
+		err := rt.unavailable(input.Profile)
+		rt.mu.RUnlock()
+		return nil, nil, err
 	}
-	return execute(ctx, rt.dbs[input.Profile].DB, p, input)
+	db.users.Add(1)
+	rt.mu.RUnlock()
+	defer db.users.Done()
+	return execute(ctx, db, p, input)
 }
 
 func newServer(rt *databaseRuntime) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "mysql-mcp", Version: version}, nil)
-	mcp.AddTool(s, &mcp.Tool{Name: "list_database_profiles", Description: "Check authorized profiles, databases, permissions and revision on first use, after connection errors or CONFIGURATION_CHANGED, or when asked for status. Reuse the list between queries. Availability and failure reasons may be cached for 30 seconds.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, profileList, error) {
-		return nil, rt.list(ctx), ctx.Err()
+	mcp.AddTool(s, &mcp.Tool{Name: "list_database_profiles", Description: "Check authorized profiles, databases, permissions and revision on first use, after connection errors or CONFIGURATION_CHANGED, or when asked for status. Reuse the list between queries. Status may be cached for 30 seconds. Ping checks connectivity only. Unknown status is inconclusive. Check error.layer, code and hint.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, profileList, error) {
+		out := rt.list(ctx)
+		if err := ctx.Err(); err != nil {
+			return toolFailure(err), profileList{}, nil
+		}
+		return nil, out, nil
 	})
-	mcp.AddTool(s, &mcp.Tool{Name: "sql_execute", Description: "Execute one MySQL statement on the requested profile. Set profile to its exact profiles[].name and use the top-level revision from the latest list or reload. Returns columns, rows and truncated for queries, or affectedRows and optional lastInsertId for writes. Never retry uncertain writes automatically."}, rt.execute)
+	mcp.AddTool(s, &mcp.Tool{Name: "sql_execute", Description: "Execute one MySQL statement. Use the exact profiles[].name and top-level revision from the latest list or reload. Revision is required for writes and DDL. Limit exploratory reads. Bind dynamic or untrusted values with ? and params. Returns columns, rows and truncated for queries, or affectedRows and optional lastInsertId for writes. Reads may reconnect once on connection failure. Never retry uncertain writes automatically."}, func(ctx context.Context, req *mcp.CallToolRequest, input statement) (*mcp.CallToolResult, any, error) {
+		res, out, err := rt.execute(ctx, req, input)
+		if err != nil {
+			return toolFailure(err), nil, nil
+		}
+		return res, out, nil
+	})
 	if rt.spec.YAMLPath != "" {
-		mcp.AddTool(s, &mcp.Tool{Name: "reload_database", Description: "Hot-reload database profiles from YAML only on user request, without restarting the agent. This may add, remove or update profiles and rebuild connections. Returns changes, the full authorized list with fresh status, and a new revision."}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, reloadResult, error) {
+		mcp.AddTool(s, &mcp.Tool{Name: "reload_database", Description: "Hot-reload database profiles from YAML only on user request, without restarting the agent. This may add, remove or update profiles and rebuild connections. Returns changes, the full authorized list with fresh status, and a new revision. If the response is lost, list profiles to confirm the active revision."}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, reloadResult, error) {
 			out, err := rt.reload(ctx)
-			return nil, out, err
+			if err != nil {
+				return toolFailure(err), reloadResult{}, nil
+			}
+			return nil, out, nil
 		})
 	}
 	return s

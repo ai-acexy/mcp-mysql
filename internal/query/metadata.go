@@ -1,7 +1,6 @@
 package query
 
 import (
-	"errors"
 	"slices"
 	"strings"
 
@@ -63,15 +62,13 @@ func (m *metadataQuery) validate(p config.Profile, params []string) error {
 	}
 	// AST 遍历顺序不保证与占位符在原文中的顺序一致。
 	slices.Sort(m.offsets)
-	if len(m.offsets) != len(params) {
-		return errors.New("INVALID_PARAMS: supply one string parameter per placeholder in SQL order.")
-	}
+
 	for _, col := range columns {
 		if !m.bounded(m.where, col, p, params) {
 			if m.outside {
 				return denied
 			}
-			return errors.New("METADATA_SCOPE_REQUIRED: restrict " + col + " to authorized databases using " + col + " = DATABASE(), a string, a bound parameter or IN. Use a single information_schema table.")
+			return &Rejection{"METADATA_SCOPE_REQUIRED", "Restrict " + col + " to authorized databases using " + col + " = DATABASE(), a string, a bound parameter or IN. Use a single information_schema table."}
 		}
 	}
 	return nil

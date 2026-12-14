@@ -118,3 +118,26 @@ func TestKeepAliveTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestCancelDuringIdlePing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &idleTestConnector{}
+		db := sql.OpenDB(keepAliveConnector{Connector: c, health: &poolHealth{}})
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		conn := borrow(t, db)
+		c.sessions[0].stall.Store(true)
+		conn.Close()
+		advance(30 * time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if next, err := db.Conn(ctx); err == nil {
+			next.Close()
+			t.Fatal("borrowed aborted session")
+		}
+		if time.Since(start) > 100*time.Millisecond || c.sessions[0].closed.Load() != 1 {
+			t.Fatal("checkout waited for background timeout")
+		}
+	})
+}

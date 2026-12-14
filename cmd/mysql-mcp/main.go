@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,8 +13,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -31,15 +28,9 @@ var version = "0.1.1-dev"
 
 type statement struct {
 	Profile  string   `json:"profile" jsonschema:"Exact profiles[].name of the requested available environment. Never substitute a database name or another profile."`
-	Revision *int     `json:"revision,omitempty" jsonschema:"Use the revision from the same response as the selected profile to reject stale requests."`
+	Revision *int     `json:"revision,omitempty" jsonschema:"Required for writes and DDL. Use the revision from the latest list or reload."`
 	SQL      string   `json:"sql" jsonschema:"One authorized MySQL statement"`
-	Params   []string `json:"params,omitempty" jsonschema:"String values for ? placeholders in SQL order"`
-}
-
-type result struct {
-	Columns   []string `json:"columns"`
-	Rows      [][]any  `json:"rows"`
-	Truncated bool     `json:"truncated"`
+	Params   []string `json:"params,omitempty" jsonschema:"Optional string values for unquoted ? placeholders in SQL order. Omit for static SQL."`
 }
 
 func pool(p config.Profile) (*profilePool, error) {
@@ -52,6 +43,8 @@ func pool(p config.Profile) (*profilePool, error) {
 		return nil, err
 	}
 	c := mysql.NewConfig()
+	// 驱动关闭已中断的传输时可能写出原始地址，仅使用本服务的脱敏诊断。
+	c.Logger = &mysql.NopLogger{}
 	c.User, c.Passwd, c.Net, c.Addr, c.DBName = p.User, password, "tcp", p.Address, p.Database
 	c.Timeout = p.ConnectTimeout
 	// SSH 转发通道未必支持单独设置读写期限，仍由请求上下文控制总时限。
@@ -61,7 +54,13 @@ func pool(p config.Profile) (*profilePool, error) {
 	}
 	c.MultiStatements = false
 	c.InterpolateParams = false
-	c.DialFunc = dial
+	c.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		wire, err := dial(ctx, network, address)
+		if handle, ok := ctx.Value(wireKey{}).(*wireHandle); ok && err == nil {
+			handle.conn = wire
+		}
+		return wire, err
+	}
 	c.Collation = "utf8mb4_unicode_ci"
 	if p.TLSEnabled {
 		name := p.TLSServerName
@@ -72,11 +71,11 @@ func pool(p config.Profile) (*profilePool, error) {
 		if p.CAFile != "" {
 			crt, err := os.ReadFile(p.CAFile)
 			if err != nil {
-				return nil, err
+				return nil, errCA
 			}
 			roots := x509.NewCertPool()
 			if !roots.AppendCertsFromPEM(crt) {
-				return nil, errors.New("caFile contains no PEM certificates")
+				return nil, errCA
 			}
 			c.TLS.RootCAs = roots
 		}
@@ -94,138 +93,209 @@ func pool(p config.Profile) (*profilePool, error) {
 	return db, nil
 }
 
-// 同一实例内多个别名可能指向同一张表，结构变更期间暂停其他执行。
-var schemaLock sync.RWMutex
+// 在 Scan 回调内消费驱动缓冲区，避免 database/sql 先复制整个大字段。
+// 字节切片只在本次回调期间有效，不保留给下一行。
+type resultCell struct {
+	value     *any
+	remaining *int
+}
 
-func runQuery(ctx context.Context, db *sql.DB, p config.Profile, input statement) (any, error) {
+func (c resultCell) Scan(src any) error {
+	if *c.remaining < 0 {
+		return nil
+	}
+	switch x := src.(type) {
+	case []byte:
+		*c.remaining -= len(x) + 2
+		if *c.remaining < 0 {
+			return nil
+		}
+		if utf8.Valid(x) {
+			*c.value = string(x)
+		} else {
+			*c.remaining -= base64.StdEncoding.EncodedLen(len(x)) + 11 - len(x)
+			if *c.remaining >= 0 {
+				*c.value = map[string]string{"base64": base64.StdEncoding.EncodeToString(x)}
+			}
+		}
+	case int64, uint64:
+		*c.value = fmt.Sprint(x)
+	default:
+		*c.value = src
+	}
+	return nil
+}
+
+func runQuery(ctx context.Context, db *sql.DB, p config.Profile, input statement) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.QueryTimeout)
 	defer cancel()
-	if len(input.SQL) == 0 || len(input.SQL) > 64<<10 {
-		return nil, errors.New("invalid SQL length")
-	}
+
 	if len(input.Params) > 128 {
-		return result{}, errors.New("query policy: too many parameters")
+		return nil, problem("SQL", "INVALID_PARAMS", "Too many parameters.", "Supply at most 128 parameters.")
 	}
 	values := make([]any, len(input.Params))
 	for i, p := range input.Params {
 		if len(p) > 64<<10 {
-			return result{}, errors.New("query policy: parameter exceeds 64 KiB")
+			return nil, problem("SQL", "INVALID_PARAMS", "Parameter exceeds 64 KiB.", "Reduce the parameter size.")
 		}
 		values[i] = p
 	}
+	if err := query.CheckRequest(input.SQL, p, input.Revision != nil); err != nil {
+		return nil, err
+	}
+	result, err := runQueryOnce(ctx, db, p, input, values, false)
+	var d *diagnostic
+	if err == nil || ctx.Err() != nil || !errors.As(err, &d) || d.OutcomeUnknown || !d.transientConnection() {
+		return result, err
+	}
+	// 建连阶段还没有会话模式，只在默认模式可确认是授权查询时重试。
+	// 新连接仍按实际模式重新授权，且重试路径绝不允许执行写入。
+	if d.connectFailed {
+		plan, checkErr := query.Authorize(input.SQL, "", p, input.Params...)
+		if checkErr != nil || plan.Write || plan.DDL || ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	result, err = runQueryOnce(ctx, db, p, input, values, true)
+	if err != nil {
+		// 池忙等诊断可能是共享对象，不能原地修改。
+		failure := *toolDiagnostic(err)
+		failure.RetryCount = 1
+		return nil, &failure
+	}
+	return result, nil
+}
+
+func runQueryOnce(ctx context.Context, db *sql.DB, p config.Profile, input statement, values []any, retry bool) ([]byte, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return result{}, databaseError("connection", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			st := db.Stats()
+			if st.MaxOpenConnections > 0 && st.InUse >= st.MaxOpenConnections {
+				return nil, poolBusy
+			}
+		}
+		return nil, databaseError("connection", err)
 	}
 	defer conn.Close()
-	var mode, dbName, charset, connectionCharset, engine, version string
-	if err := conn.QueryRowContext(ctx, "SELECT @@SESSION.sql_mode,DATABASE(),@@character_set_client,@@character_set_connection,@@default_storage_engine,VERSION()").Scan(&mode, &dbName, &charset, &connectionCharset, &engine, &version); err != nil {
-		return result{}, databaseError("read SQL mode", err)
+	var wire *wireHandle
+	if err := conn.Raw(func(c any) error { wire = c.(*keepAliveConn).wire; return nil }); err != nil {
+		return nil, err
 	}
-	if err := sessionError(dbName == p.Database, charset, connectionCharset, version); err != nil {
+	// 包括驱动关闭 Rows、排空结果及 SSH 通道时的取消。
+	done := make(chan struct{})
+	stopAbort := context.AfterFunc(ctx, func() { defer close(done); wire.abort() })
+	defer func() {
+		if !stopAbort() {
+			<-done
+			discard(conn)
+		}
+	}()
+	mode, err := sessionMode(ctx, conn, p.Database)
+	if err != nil {
+		discard(conn)
 		return nil, err
 	}
 	plan, err := query.Authorize(input.SQL, mode, p, input.Params...)
 	if err != nil {
-		return result{}, fmt.Errorf("query policy: %w", err)
-	}
-	if (plan.Write || plan.DDL) && p.MaxBytes < 96 {
-		return nil, errors.New("write result budget too small")
-	}
-	if plan.DDL {
-		if !schemaLock.TryLock() {
-			return nil, errors.New("schema is busy")
-		}
-		defer schemaLock.Unlock()
-		defer conn.Raw(func(any) error { return driver.ErrBadConn })
-		if !strings.EqualFold(engine, "innodb") {
-			return nil, errors.New("DDL requires InnoDB")
-		}
-		if err := verifyObjects(ctx, conn, plan); err != nil {
-			return nil, err
-		}
-		return mutate(ctx, conn, nil, input.SQL, values)
-	}
-	if !schemaLock.TryRLock() {
-		return nil, errors.New("schema change in progress")
-	}
-	defer schemaLock.RUnlock()
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: !plan.Write})
-	if err != nil {
-		return result{}, databaseError("begin transaction", err)
-	}
-	defer tx.Rollback()
-	if err := verifyObjects(ctx, tx, plan); err != nil {
 		return nil, err
 	}
-	if plan.Write {
-		return mutate(ctx, tx, tx, input.SQL, values)
+	if plan.Write || plan.DDL {
+		if retry {
+			return nil, problem("POLICY", "PERMISSION_DENIED", "Only reads can be retried.", "Check the target session mode.")
+		}
+		if input.Revision == nil {
+			return nil, query.RevisionRequired
+		}
+		if p.MaxBytes < 96 {
+			return nil, resultError("Write result budget too small.")
+		}
+		return mutate(ctx, conn, input.SQL, values)
 	}
 	queryCtx, stop := context.WithCancel(ctx)
 	defer stop()
-	rows, err := tx.QueryContext(queryCtx, input.SQL, values...)
+	rows, err := conn.QueryContext(queryCtx, input.SQL, values...)
 	if err != nil {
-		return result{}, databaseError("query", err)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		d := databaseError("query", err)
+		if d.transientConnection() {
+			discard(conn)
+		}
+		return nil, d
 	}
-	defer rows.Close()
+	complete := false
+	defer func() {
+		if !complete {
+			wire.abort()
+			stop()
+		}
+		rows.Close()
+		if !complete {
+			discard(conn)
+		}
+	}()
 	columns, err := rows.Columns()
 	if err != nil {
-		return result{}, databaseError("result metadata", err)
+		return nil, databaseError("result metadata", err)
 	}
-	out := result{Columns: columns, Rows: [][]any{}}
-	header, err := json.Marshal(out)
-	if err != nil || len(header) > p.MaxBytes {
-		return nil, errors.New("column metadata exceeds result budget")
+
+	header, err := json.Marshal(columns)
+	const prefix = `{"columns":`
+	const middle = `,"rows":[`
+	const tail = `],"truncated":false}`
+	if err != nil || len(header)+len(prefix)+len(middle)+len(tail) > p.MaxBytes {
+		return nil, resultError("Column metadata exceeds the result budget.")
 	}
-	size := len(header)
+	buf := append([]byte(prefix), header...)
+	buf = append(buf, middle...)
+	truncated := func() ([]byte, error) {
+		return append(buf, `],"truncated":true}`...), nil
+	}
+	data := make([]any, len(columns))
+	ptr := make([]any, len(columns))
+	var budget int
+	for i := range data {
+		ptr[i] = resultCell{&data[i], &budget}
+	}
+	count := 0
 	for rows.Next() {
-		if len(out.Rows) >= p.MaxRows {
-			out.Truncated = true
-			stop()
-			return out, nil
+		if count >= p.MaxRows {
+			return truncated()
 		}
-		data := make([]any, len(columns))
-		ptr := make([]any, len(columns))
-		for i := range data {
-			ptr[i] = &data[i]
+		remaining := p.MaxBytes - len(buf) - len(tail)
+		if count > 0 {
+			remaining--
 		}
+		budget = remaining - 1 - len(columns)
 		if err := rows.Scan(ptr...); err != nil {
-			return result{}, databaseError("scan row", err)
+			return nil, databaseError("scan row", err)
 		}
-		for i, v := range data {
-			switch x := v.(type) {
-			case []byte:
-				// Keep DECIMAL/date strings exact and render non-UTF-8 bytes losslessly.
-				if utf8.Valid(x) {
-					data[i] = string(x)
-				} else {
-					data[i] = map[string]string{"base64": base64.StdEncoding.EncodeToString(x)}
-				}
-			case int64:
-				data[i] = fmt.Sprint(x)
-			case uint64:
-				data[i] = fmt.Sprint(x)
-			}
+		if budget < 0 {
+			return truncated()
 		}
 		b, err := json.Marshal(data)
 		if err != nil {
-			return result{}, errors.New("encode result row")
+			return nil, resultError("Cannot encode the result row.")
 		}
-		if len(out.Rows) > 0 {
-			size++
+		if len(b) > remaining {
+			return truncated()
 		}
-		size += len(b)
-		if size > p.MaxBytes {
-			out.Truncated = true
-			stop()
-			return out, nil
+		if count > 0 {
+			buf = append(buf, ',')
 		}
-		out.Rows = append(out.Rows, data)
+		buf = append(buf, b...)
+		count++
 	}
 	if err := rows.Err(); err != nil {
-		return result{}, databaseError("read result", err)
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return nil, databaseError("read result", err)
 	}
-	return out, nil
+	complete = true
+	return append(buf, tail...), nil
 }
 
 func main() {
@@ -254,7 +324,7 @@ func start() error {
 		}
 		db, err := pool(p)
 		if err != nil {
-			return err
+			return poolError(err)
 		}
 		defer db.Close()
 		ctx, stop := context.WithTimeout(context.Background(), 12*time.Second)
@@ -276,14 +346,18 @@ func start() error {
 	return s.Run(ctx, &mcp.StdioTransport{})
 }
 
-func execute(ctx context.Context, db *sql.DB, p config.Profile, input statement) (*mcp.CallToolResult, any, error) {
-	out, err := runQuery(ctx, db, p, input)
+func execute(ctx context.Context, db *profilePool, p config.Profile, input statement) (*mcp.CallToolResult, any, error) {
+	data, err := runQuery(ctx, db.DB, p, input)
+	if err == nil {
+		db.health.record(nil)
+	} else if connectionFailure(err) {
+		db.health.invalidate()
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	data, err := json.Marshal(out)
-	if err != nil || len(data) > p.MaxBytes {
-		return nil, nil, errors.New("response exceeds budget")
+	if len(data) > p.MaxBytes {
+		return nil, nil, resultError("Response exceeds budget.")
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil, nil
 }
