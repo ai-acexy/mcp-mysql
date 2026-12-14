@@ -161,3 +161,4 @@ vite.config.ts.timestamp-*
 /mysql-mcp
 /config.json
 docs
+/test
