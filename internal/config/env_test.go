@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -51,6 +52,7 @@ func TestUserDoesNotDeterminePermissions(t *testing.T) {
 }
 
 func TestTLSConfig(t *testing.T) {
+	fixture := filepath.Join(t.TempDir(), "example")
 	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.example", "MCP_MYSQL_DEV_DATABASE=orders", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
 	proxy := []string{"PROXY_TYPE=socks5", "PROXY_HOST=proxy.example", "PROXY_PORT=1080"}
 	ssh := []string{"SSH_HOST=ssh.example", "SSH_USER=test", "SSH_KNOWN_HOSTS=/example", "SSH_AGENT=true"}
@@ -67,7 +69,7 @@ func TestTLSConfig(t *testing.T) {
 		} {
 			env := base
 			for _, kv := range append(strings.Fields(tc.settings), route...) {
-				env = append(env, "MCP_MYSQL_DEV_"+kv)
+				env = append(env, "MCP_MYSQL_DEV_"+strings.ReplaceAll(kv, "/example", fixture))
 			}
 			cfg, err := read(env)
 			if (err != nil) != tc.invalid || err == nil && cfg.Profiles["dev"].TLSEnabled != tc.enabled {

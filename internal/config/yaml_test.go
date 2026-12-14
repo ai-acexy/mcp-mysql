@@ -3,15 +3,20 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 func TestYAML(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mysql.yaml")
+	fixtures := strings.NewReplacer(
+		"/example", strconv.Quote(path+".example"),
+		"/key", strconv.Quote(path+".key"),
+	)
 	load := func(body string) (Config, error) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(fixtures.Replace(body)), 0600); err != nil {
 			t.Fatal(err)
 		}
 		return read([]string{"MCP_MYSQL_CONFIG_YAML=" + path, "MCP_MYSQL_CONFIG=bad", "MCP_MYSQL_DEV_PASSWORD=ignored", "MCP_MYSQL_DEV_TLS_ENABLED=true", "MCP_MYSQL_DEV_ALLOW_UPDATE=true", "MCP_MYSQL_PROFILES=invalid", "MCP_MYSQL_UNKNOWN=1", "MCP_MYSQL_TRANSPORT=http"})
