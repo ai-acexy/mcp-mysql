@@ -9,7 +9,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
-	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
+	driver "github.com/pingcap/tidb/pkg/parser/test_driver"
 )
 
 type Object struct{ Database, Table string }
@@ -26,7 +26,7 @@ func Check(sql, modes string) error {
 	return err
 }
 
-func Authorize(sql, modes string, p config.Profile) (Plan, error) {
+func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, error) {
 	if err := preflight(sql, modes); err != nil {
 		return Plan{}, err
 	}
@@ -40,7 +40,7 @@ func Authorize(sql, modes string, p config.Profile) (Plan, error) {
 	if err != nil || len(stmts) != 1 || len(warnings) != 0 {
 		return Plan{}, unsupported
 	}
-	v := &visitor{profile: p, db: p.Database}
+	v := &visitor{profile: p, db: p.Database, metadata: metadataSource(stmts[0])}
 	a := p.Allow
 	switch n := stmts[0].(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
@@ -112,6 +112,11 @@ func Authorize(sql, modes string, p config.Profile) (Plan, error) {
 		}
 		return Plan{}, denied
 	}
+	if v.metadata != nil {
+		if err := v.metadata.validate(p, params); err != nil {
+			return Plan{}, err
+		}
+	}
 	if v.plan.Write && len(v.plan.Tables) == 0 {
 		return Plan{}, denied
 	}
@@ -119,6 +124,7 @@ func Authorize(sql, modes string, p config.Profile) (Plan, error) {
 }
 
 type visitor struct {
+	metadata *metadataQuery
 	profile  config.Profile
 	plan     Plan
 	invalid  bool
@@ -191,6 +197,7 @@ func safeFunction(name string) bool {
 func (v *visitor) Enter(node ast.Node) (ast.Node, bool) {
 	switch n := node.(type) {
 	case *ast.SelectStmt:
+		v.require(v.metadata == nil || len(v.scopes) == 0)
 		v.require(v.permitted(v.profile.Allow.Select, "SELECT") && n.LockInfo == nil && n.SelectIntoOpt == nil && len(n.TableHints) == 0)
 		v.scopes = append(v.scopes, len(v.ctes))
 	case *ast.SetOprStmt:
@@ -200,8 +207,16 @@ func (v *visitor) Enter(node ast.Node) (ast.Node, bool) {
 		if n.IsRecursive {
 			v.ctes = append(v.ctes, n.Name.O)
 		}
+	case *driver.ParamMarkerExpr:
+		if v.metadata != nil {
+			v.metadata.offsets = append(v.metadata.offsets, n.Offset)
+		}
 	case *ast.TableName:
-		v.table(n)
+		if v.metadata == nil {
+			v.table(n)
+		} else {
+			v.require(n == v.metadata.table)
+		}
 	case *ast.ColumnName:
 		v.schema(n.Schema.O)
 	case *ast.WildCardField:

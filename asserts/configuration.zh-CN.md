@@ -233,6 +233,27 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 
 监听地址、路径和来源限制见[HTTP 参数](#http)。
 
+## 表结构查询
+
+具有 `SELECT` 权限的连接可直接查询下表中的 `information_schema` 元数据，无需把系统库加入配置。每次使用一张表，按当前连接授权库限定范围。例如，向 `sql_execute` 传入以下语句和 `params: ["purchases"]`。
+
+```sql
+SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+ORDER BY ORDINAL_POSITION
+```
+
+| 元数据表 | 必须限制的列 |
+| --- | --- |
+| `SCHEMATA` | `SCHEMA_NAME` |
+| `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
+| `CHECK_CONSTRAINTS` | `CONSTRAINT_SCHEMA` |
+| `KEY_COLUMN_USAGE` | `TABLE_SCHEMA`, `REFERENCED_TABLE_SCHEMA` |
+| `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_SCHEMA` |
+
+每个必填列都必须通过 `=` 或 `IN` 限定为授权库，可使用 `DATABASE()`、字符串或 `?` 绑定值。每个 `OR` 分支都要满足范围限制。查询非外键时，`REFERENCED_TABLE_SCHEMA IS NULL` 也有效。此入口不支持 JOIN、子查询、CTE 或 UNION。收到 `METADATA_SCOPE_REQUIRED` 时按提示补充条件，收到 `PERMISSION_DENIED` 时停止。
+
 ## 查询语句与返回结果
 
 例如，需要查询带单引号的文本时，可以这样调用 `sql_execute`。SQL 里的占位符不加引号，值通过参数单独传入。

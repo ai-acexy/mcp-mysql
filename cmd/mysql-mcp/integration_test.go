@@ -139,6 +139,33 @@ func TestLocalMySQL(t *testing.T) {
 			t.Fatal("unexpected result", name)
 		}
 	}
+	const columns = "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME='items' AND COLUMN_NAME='label'"
+	expect("single", columns, "label", a)
+	expect("reader", columns, "label", a)
+	expect("both", columns, "label", b)
+	expect("single", "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='items'", "items")
+	for _, spec := range []struct{ table, filter string }{
+		{"SCHEMATA", "SCHEMA_NAME=?"},
+		{"TABLES", "TABLE_SCHEMA=?"},
+		{"COLUMNS", "TABLE_SCHEMA=?"},
+		{"STATISTICS", "TABLE_SCHEMA=?"},
+		{"TABLE_CONSTRAINTS", "TABLE_SCHEMA=?"},
+		{"PARTITIONS", "TABLE_SCHEMA=?"},
+		{"CHECK_CONSTRAINTS", "CONSTRAINT_SCHEMA=?"},
+		{"KEY_COLUMN_USAGE", "TABLE_SCHEMA=? AND (REFERENCED_TABLE_SCHEMA IS NULL OR REFERENCED_TABLE_SCHEMA=DATABASE())"},
+		{"REFERENTIAL_CONSTRAINTS", "CONSTRAINT_SCHEMA=? AND UNIQUE_CONSTRAINT_SCHEMA=DATABASE()"},
+	} {
+		stmt := "SELECT COUNT(*) FROM information_schema." + spec.table + " WHERE " + spec.filter
+		call("single", stmt, false, a)
+		if msg := call("single", stmt, true, b); !strings.Contains(msg, "PERMISSION_DENIED") {
+			t.Fatal("wrong metadata denial", spec.table)
+		}
+	}
+	call("single", columns, true, b)
+	call("single", "SELECT * FROM information_schema.COLUMNS", true)
+	call("single", "SELECT * FROM information_schema.PROCESSLIST", true)
+	call("single", "SELECT * FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? OR 1=1", true, a)
+	t.Log("scoped metadata and wide-account denials passed")
 	expect("single", "SELECT label FROM items", a)
 	expect("both", "SELECT label FROM items", b)
 	expect("both", "SELECT x.label FROM "+a+".items x JOIN "+b+".items y ON x.id=y.id", a)
@@ -167,4 +194,17 @@ func TestLocalMySQL(t *testing.T) {
 	expect("both", "SELECT COUNT(*) FROM scratch", "0")
 	call("both", "DROP TABLE scratch", false)
 	t.Log("bound special characters, CRUD and DDL passed")
+	setup("cross-schema reference", "CREATE TABLE "+a+".child (id INT PRIMARY KEY, parent_id INT, FOREIGN KEY (parent_id) REFERENCES "+b+".items(id)) ENGINE=InnoDB")
+	cleanup("DROP TABLE " + a + ".child")
+	for _, spec := range []struct{ table, owner, ref string }{
+		{"KEY_COLUMN_USAGE", "TABLE_SCHEMA", "REFERENCED_TABLE_SCHEMA"},
+		{"REFERENTIAL_CONSTRAINTS", "CONSTRAINT_SCHEMA", "UNIQUE_CONSTRAINT_SCHEMA"},
+	} {
+		stmt := "SELECT " + spec.ref + " FROM information_schema." + spec.table + " WHERE TABLE_NAME='child' AND " + spec.owner + "=?"
+		call("single", stmt, true, a)
+		stmt += " AND " + spec.ref + "=?"
+		call("single", stmt, true, a, b)
+		expect("both", stmt, b, a, b)
+	}
+	t.Log("cross-schema foreign key metadata scoped to both databases")
 }

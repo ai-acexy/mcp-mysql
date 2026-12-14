@@ -146,6 +146,8 @@ YAML 模式下，在 `databases` 中增加连接后调用 `reload_database`。�
 - [YAML 配置与热重载](asserts/configuration.zh-CN.md#yaml)
 - [常见问题](asserts/configuration.zh-CN.md#常见问题)
 
+具有 `SELECT` 权限的连接可使用 [information_schema 查询表结构](asserts/configuration.zh-CN.md#表结构查询)，范围限定在该连接的授权库内。
+
 ## MCP 工具
 
 使用 `list_database_profiles` 查看可用环境和权限，再调用 `sql_execute`。YAML 模式额外提供 `reload_database`，重载成功后直接使用返回的完整授权列表 `profiles` 和版本 `revision`。详见[文件配置](asserts/configuration.zh-CN.md#yaml)。

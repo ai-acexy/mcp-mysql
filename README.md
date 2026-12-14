@@ -144,6 +144,8 @@ For YAML, add profiles under `databases` and call `reload_database`. For environ
 - [YAML configuration and reload](asserts/configuration.md#yaml)
 - [Troubleshooting](asserts/configuration.md#troubleshooting)
 
+Profiles with `SELECT` permission can [inspect schema metadata](asserts/configuration.md#schema-inspection) within their authorized databases.
+
 ## MCP tools
 
 Call `list_database_profiles` to discover permissions and pass a profile to `sql_execute`. [YAML mode](asserts/configuration.md#yaml) also provides `reload_database`. A successful reload returns the complete authorized `profiles` list and `revision` for immediate use.

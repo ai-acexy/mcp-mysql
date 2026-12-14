@@ -233,6 +233,27 @@ Run `npx -y @acexy/mysql-mcp` with the server configuration and connect the clie
 
 See [HTTP settings](#http) for binding, path and origin restrictions.
 
+## Schema inspection
+
+Profiles with `SELECT` permission can inspect the following `information_schema` tables without adding a system database to the configuration. Query one table at a time. For example, pass this statement and `params: ["purchases"]` to `sql_execute`.
+
+```sql
+SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+ORDER BY ORDINAL_POSITION
+```
+
+| Metadata table | Required filters |
+| --- | --- |
+| `SCHEMATA` | `SCHEMA_NAME` |
+| `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
+| `CHECK_CONSTRAINTS` | `CONSTRAINT_SCHEMA` |
+| `KEY_COLUMN_USAGE` | `TABLE_SCHEMA`, `REFERENCED_TABLE_SCHEMA` |
+| `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_SCHEMA` |
+
+Restrict each required column with `=` or `IN` using `DATABASE()`, authorized string literals or bound `?` values. Every `OR` branch must be scoped. For non-foreign keys, `REFERENCED_TABLE_SCHEMA IS NULL` is also valid. Metadata queries exclude joins, subqueries, CTEs and unions. Follow `METADATA_SCOPE_REQUIRED` to supply missing filters. Stop on `PERMISSION_DENIED`.
+
 ## SQL and results
 
 For example, call `sql_execute` with a text value that contains a quote. Leave the placeholder unquoted and pass the value separately.

@@ -124,7 +124,7 @@ func runQuery(ctx context.Context, db *sql.DB, p config.Profile, input statement
 	if err := sessionError(dbName == p.Database, charset, connectionCharset, version); err != nil {
 		return nil, err
 	}
-	plan, err := query.Authorize(input.SQL, mode, p)
+	plan, err := query.Authorize(input.SQL, mode, p, input.Params...)
 	if err != nil {
 		return result{}, fmt.Errorf("query policy: %w", err)
 	}
