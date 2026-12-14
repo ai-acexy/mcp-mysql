@@ -11,8 +11,25 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/go-sql-driver/mysql"
 )
+
+// 初始化错误可能含文件路径和底层凭据，仅保留可操作的固定诊断。
+func poolError(p config.Profile, err error) error {
+	hint := "check credentials and route settings"
+	switch {
+	case strings.HasPrefix(err.Error(), "load SSH known_hosts:"):
+		hint = "check the SSH knownHosts file and its format"
+	case strings.HasPrefix(err.Error(), "read SSH key:"), strings.HasPrefix(err.Error(), "parse SSH key:"), strings.HasPrefix(err.Error(), "SSH key passphrase"):
+		hint = "check the SSH private key and passphrase"
+	case strings.HasPrefix(err.Error(), "SSH agent requested"):
+		hint = "check SSH_AUTH_SOCK and the SSH agent"
+	case p.CAFile != "" && (strings.HasPrefix(err.Error(), "caFile") || strings.HasPrefix(err.Error(), "open ") || strings.HasPrefix(err.Error(), "read ")):
+		hint = "check the MySQL TLS CA file and PEM format"
+	}
+	return fmt.Errorf("PROFILE_UNAVAILABLE: %s, then reload YAML or restart the server.", hint)
+}
 
 func sessionError(databaseMatches bool, charset, connectionCharset, version string) error {
 	switch {

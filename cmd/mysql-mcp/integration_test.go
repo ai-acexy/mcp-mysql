@@ -86,7 +86,7 @@ func TestLocalMySQL(t *testing.T) {
 	reader := both
 	reader.User, reader.PasswordEnv, reader.Database = id, "MYSQL_TEST_READER_SECRET", a
 	profiles := map[string]config.Profile{"single": p, "both": both, "reader": reader}
-	pools := map[string]*sql.DB{}
+	pools := map[string]*profilePool{}
 	for name, profile := range profiles {
 		db, err := pool(profile)
 		if err != nil {

@@ -30,10 +30,10 @@ import (
 var version = "0.1.1-dev"
 
 type statement struct {
-	Profile  string   `json:"profile" jsonschema:"Exact profile name from the latest list_database_profiles or successful reload_database response"`
+	Profile  string   `json:"profile" jsonschema:"Exact profiles[].name of the requested available environment. Never substitute a database name or another profile."`
 	Revision *int     `json:"revision,omitempty" jsonschema:"Use the revision from the same response as the selected profile to reject stale requests."`
 	SQL      string   `json:"sql" jsonschema:"One authorized MySQL statement"`
-	Params   []string `json:"params,omitempty" jsonschema:"Positional values for question-mark placeholders"`
+	Params   []string `json:"params,omitempty" jsonschema:"String values for ? placeholders in SQL order"`
 }
 
 type result struct {
@@ -42,7 +42,7 @@ type result struct {
 	Truncated bool     `json:"truncated"`
 }
 
-func pool(p config.Profile) (*sql.DB, error) {
+func pool(p config.Profile) (*profilePool, error) {
 	password := p.Password()
 	if password == "" {
 		return nil, errors.New("MySQL password environment variable is empty")
@@ -85,7 +85,8 @@ func pool(p config.Profile) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db := sql.OpenDB(conn)
+	db := &profilePool{}
+	db.DB = sql.OpenDB(keepAliveConnector{Connector: conn, health: &db.health})
 	db.SetMaxOpenConns(p.MaxOpen)
 	db.SetMaxIdleConns(min(2, p.MaxOpen))
 	db.SetConnMaxIdleTime(2 * time.Minute)
@@ -264,10 +265,7 @@ func start() error {
 		fmt.Fprintln(os.Stderr, "profile connection OK:", *check)
 		return nil
 	}
-	rt, err := newRuntime(spec)
-	if err != nil {
-		return err
-	}
+	rt := newRuntime(spec)
 	defer rt.close()
 	s := newServer(rt)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

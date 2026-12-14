@@ -18,7 +18,7 @@ type Plan struct {
 	Tables     []Object
 }
 
-var denied = errors.New("PERMISSION_DENIED: statement or object is outside the permitted scope. Check list_database_profiles for allowed databases and operations.")
+var denied = errors.New("PERMISSION_DENIED: statement or object is outside the permitted scope. Check the cached profile scope and stop.")
 var unsupported = errors.New("unsupported SQL syntax or session mode")
 
 func Check(sql, modes string) error {
@@ -108,7 +108,7 @@ func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, err
 	}
 	if _, ok := stmts[0].Accept(v); !ok || v.invalid {
 		if v.missing != "" {
-			return Plan{}, errors.New("PERMISSION_DENIED: this statement requires " + v.missing + " permission on the selected profile. Call list_database_profiles to review permissions.")
+			return Plan{}, errors.New("PERMISSION_DENIED: this statement requires " + v.missing + " permission on the selected profile. Stop and report the missing permission.")
 		}
 		return Plan{}, denied
 	}

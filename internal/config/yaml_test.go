@@ -39,6 +39,10 @@ func TestYAML(t *testing.T) {
 		!other.TLSEnabled || other.Allow != (Permissions{Update: true}) || other.MaxRows != 10 {
 		t.Fatal("profiles must not inherit TLS, permissions or limits")
 	}
+	cfg, err = load(minimal + "    ssh: {host: jump.invalid, user: test, keyFile: /key}\n")
+	if err != nil || cfg.Profiles["dev"].SSH == nil || cfg.Profiles["dev"].SSH.KnownHosts != "" {
+		t.Fatal("expected optional knownHosts", err)
+	}
 	for tls, enabled := range map[string]bool{"true": true, "false": false, "{enabled: true}": true, "{caFile: /example}": true, "{serverName: db.invalid}": true} {
 		got, err := load(minimal + "    tls: " + tls)
 		if err != nil || got.Profiles["dev"].TLSEnabled != enabled {

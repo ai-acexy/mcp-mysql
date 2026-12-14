@@ -152,9 +152,16 @@ func (c *ownedSSHConn) Close() error {
 }
 
 func sshDial(upstream Dial, s config.SSH) (Dial, error) {
-	checkHost, err := knownhosts.New(s.KnownHosts)
-	if err != nil {
-		return nil, fmt.Errorf("load SSH known_hosts: %w", err)
+	// 仅省略配置时跳过主机身份校验。指定文件后，加载或验证失败都必须终止连接。
+	var checkHost ssh.HostKeyCallback
+	if s.KnownHosts == "" {
+		checkHost = ssh.InsecureIgnoreHostKey()
+	} else {
+		var err error
+		checkHost, err = knownhosts.New(s.KnownHosts)
+		if err != nil {
+			return nil, fmt.Errorf("load SSH known_hosts: %w", err)
+		}
 	}
 	var signer ssh.Signer
 	var agentPath string

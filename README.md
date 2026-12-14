@@ -159,7 +159,7 @@ Call `list_database_profiles` to discover permissions and pass a profile to `sql
 }
 ```
 
-Use the actual `revision` from the latest response in place of `1`. It is optional and guards against stale requests. Values bind to positional `?` placeholders. Listing and reloading do not test connectivity.
+Use the actual `revision` from the latest response in place of `1`. It is optional and guards against stale requests. Values bind to positional `?` placeholders. Reuse the latest list and revision across queries and known profiles. Connection status is cached for 30 seconds. Reload always probes again. Check each profile’s `available` flag and optional `reason`. A failed connection leaves the other profiles usable.
 
 ## License
 

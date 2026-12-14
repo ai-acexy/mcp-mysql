@@ -284,8 +284,9 @@ func TestRouteMatrix(t *testing.T) {
 	cert := server.TLS.Certificates[0]
 	matrix := func(t *testing.T, target string, check func(*testing.T, net.Conn)) {
 		for _, kind := range []string{"direct", "socks5", "http-connect", "https-connect"} {
-			for _, jump := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/ssh=%v", kind, jump), func(t *testing.T) {
+			for _, sshMode := range []string{"off", "verified", "unverified"} {
+				jump := sshMode != "off"
+				t.Run(fmt.Sprintf("%s/ssh=%s", kind, sshMode), func(t *testing.T) {
 					var proxyHits, sshHits atomic.Int32
 					p := config.Profile{Address: target}
 					next := target
@@ -298,6 +299,9 @@ func TestRouteMatrix(t *testing.T) {
 							mode = "encrypted"
 						}
 						p.SSH = testJump(t, target, mode, &sshHits)
+						if sshMode == "unverified" {
+							p.SSH.KnownHosts = ""
+						}
 						next = p.SSH.Address
 					}
 					if kind != "direct" {
@@ -489,5 +493,12 @@ func TestRouteCancellation(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMissingKnownHosts(t *testing.T) {
+	_, err := sshDial(nil, config.SSH{KnownHosts: filepath.Join(t.TempDir(), "missing")})
+	if err == nil || !strings.Contains(err.Error(), "load SSH known_hosts") {
+		t.Fatal("missing host file must not disable verification", err)
 	}
 }

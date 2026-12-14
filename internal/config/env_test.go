@@ -51,11 +51,30 @@ func TestUserDoesNotDeterminePermissions(t *testing.T) {
 	}
 }
 
+func TestOptionalKnownHosts(t *testing.T) {
+	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.invalid", "MCP_MYSQL_DEV_DATABASE=orders", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_PASSWORD=placeholder", "MCP_MYSQL_DEV_SSH_HOST=jump.invalid", "MCP_MYSQL_DEV_SSH_USER=test", "MCP_MYSQL_DEV_SSH_AGENT=true"}
+	for _, path := range []string{"", filepath.Join(t.TempDir(), "hosts")} {
+		env := base
+		if path != "" {
+			env = append(base, "MCP_MYSQL_DEV_SSH_KNOWN_HOSTS="+path)
+		}
+		cfg, err := read(env)
+		if err != nil || cfg.Profiles["dev"].SSH == nil || cfg.Profiles["dev"].SSH.KnownHosts != path {
+			t.Fatal("unexpected host verification settings", err)
+		}
+	}
+	for _, path := range []string{"", "relative"} {
+		if _, err := read(append(base, "MCP_MYSQL_DEV_SSH_KNOWN_HOSTS="+path)); err == nil {
+			t.Error("accepted invalid explicit path")
+		}
+	}
+}
+
 func TestTLSConfig(t *testing.T) {
 	fixture := filepath.Join(t.TempDir(), "example")
 	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.example", "MCP_MYSQL_DEV_DATABASE=orders", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
 	proxy := []string{"PROXY_TYPE=socks5", "PROXY_HOST=proxy.example", "PROXY_PORT=1080"}
-	ssh := []string{"SSH_HOST=ssh.example", "SSH_USER=test", "SSH_KNOWN_HOSTS=/example", "SSH_AGENT=true"}
+	ssh := []string{"SSH_HOST=ssh.example", "SSH_USER=test", "SSH_AGENT=true"}
 	for _, route := range [][]string{nil, proxy, ssh, append(proxy, ssh...)} {
 		for _, tc := range []struct {
 			settings         string

@@ -57,9 +57,9 @@ http:
 
 | 工具 | 参数 | 调用时机 |
 | --- | --- | --- |
-| `list_database_profiles` | `{}` | 初次选择环境或版本过期时，读取当前授权列表、版本和重载能力 |
-| `sql_execute` | 必填 `profile`、`sql`，可选 `params`、`revision` | 检查目标库和权限后执行一条语句。使用最近一次成功列举或重载返回的别名及版本 |
-| `reload_database` | `{}`，仅 YAML | 用户要求刷新时重新读取启动文件。不能传入文件名、凭据或权限 |
+| `list_database_profiles` | `{}` | 首次使用、连接异常、收到 `CONFIGURATION_CHANGED` 或用户要求查看状态时列举 |
+| `sql_execute` | 必填 `profile`、`sql`，可选 `params`、`revision` | 检查目标库和权限后执行一条语句。使用最近一次成功列举或重载返回的 `profiles[].name` 原值及顶层 `revision` |
+| `reload_database` | `{}`，仅 YAML | 按用户要求热加载 YAML，可新增、移除或更新连接配置，按需重建连接池。不能传入文件名、凭据或权限 |
 
 例如，将 YAML 中的 `dev` 改为 `staging`，保留 `prod`，首次成功重载可返回以下内容。
 
@@ -68,19 +68,25 @@ http:
   "revision": 2,
   "reloadSupported": true,
   "profiles": [
-    {"name": "prod", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
-    {"name": "staging", "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
+    {"name": "prod", "available": false, "reason": "ping: connection refused; check the host, port and listener", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
+    {"name": "staging", "available": true, "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
   ],
   "added": ["staging"],
   "updated": [],
   "removed": ["dev"],
   "unchanged": ["prod"],
   "connectionVerified": false,
-  "nextAction": "Replace cached profiles with this list. Use the returned profile name and revision for sql_execute. No additional list call is needed."
+  "nextAction": "Use the returned profiles and revision directly for sql_execute. If the target is missing or unavailable, report it without switching profiles."
 }
 ```
 
-直接用 `profiles` 替换旧列表，无需再次列举。`revision` 从进程启动时的 1 开始，每次成功重载都会递增，即使内容未变。省略版本号就不会检查配置是否过期。重载等待在途执行结束后切换，配置校验或建池失败保留旧配置。数据库连接按需建立，列举和重载成功都不能证明账号能登录。
+直接用 `profiles` 替换旧列表，无需再次列举。`revision` 从进程启动时的 1 开始，每次成功重载都会递增，即使内容未变。省略版本号就不会检查配置是否过期。重载等待在途执行结束后切换，配置格式或授权校验失败时保留原配置。
+
+工具注册不要求数据库在线。同一会话连续执行 SQL 或切换已知连接时，复用最近一次列举或重载返回的列表和版本。语法错误和权限拒绝无需重新列举。
+
+每个连接池独立缓存探测结果 30 秒，包括成功和失败。并发列举共享正在进行的探测，空闲保活也会更新状态。缓存到期无需主动列举。列举只对没有有效缓存的可见连接池并行执行 Ping，共享 3 秒超时。重载会强制重新探测所有可见连接池。连接池初始化或探测失败的连接返回 `available: false` 和脱敏的 `reason`，其他连接仍可使用。仅当所有可见连接探测成功时，重载结果中的 `connectionVerified` 才为真。Ping 只反映当前连通性，不能证明 SQL 权限。
+
+即使所有连接都不可用，有效配置也会在重载后生效，不会回退到旧凭据。网络恢复后，失败状态最多可能保留 30 秒，可等缓存过期后再查看状态。建池失败返回 `PROFILE_UNAVAILABLE` 时，请修正文件或凭据，再重载 YAML 或重启服务。
 
 ## 多连接与跨库联查
 
@@ -210,12 +216,12 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 }
 ```
 
-使用前请核对跳板机的主机密钥。SSH 默认端口为 22。以下两种认证方式二选一。
+省略 `ssh.knownHosts`（环境变量后缀 `SSH_KNOWN_HOSTS`）时接受任意主机密钥，不读取或写入默认 known_hosts 文件。此时无法识别冒充跳板机的服务器。生产环境建议显式指定已核实主机密钥的文件绝对路径。指定后，文件不存在、主机未知或密钥不匹配都会失败，不会降级。SSH 默认端口为 22。以下两种认证方式二选一。
 
 - **SSH Agent** — 设置 `SSH_AGENT=true`，确保 MCP 进程可以访问 `SSH_AUTH_SOCK`。
 - **私钥文件** — 省略 `SSH_AGENT`，配置 `SSH_KEY_FILE`。加密私钥还需设置 `SSH_KEY_PASSPHRASE`。
 
-同时配置两组时，代理连接跳板机，再由跳板机建立到 MySQL 的转发通道。无需手动开启本地转发端口。任何一跳失败都会终止连接。MySQL TLS 默认关闭。HTTPS 代理证书和 SSH 主机密钥仍独立校验，最后一跳可能未加密。
+同时配置两组时，代理连接跳板机，再由跳板机建立到 MySQL 的转发通道。无需手动开启本地转发端口。任何一跳失败都会终止连接。MySQL TLS 默认关闭。HTTPS 代理证书校验独立于可选的 SSH 主机密钥校验，最后一跳可能未加密。
 
 ## 本地服务与令牌认证
 
@@ -275,7 +281,7 @@ ORDER BY ORDINAL_POSITION
 ```
 
 - `sql` 为单条 UTF-8 语句，最多 64 KiB。可选的 `params` 最多接受 128 个按位置绑定的字符串，每个最多 64 KiB。标识符不能作为值绑定。
-- 可用 `SHOW TABLES`、`SHOW COLUMNS FROM purchases`、`SHOW INDEX FROM purchases` 或 `EXPLAIN SELECT …` 查看结构和计划。使用 `list_database_profiles` 获取授权库列表。`SHOW DATABASES`、`USE`、可执行注释、优化器提示、例程及未经许可的函数会被拒绝。
+- 可用 `SHOW TABLES`、`SHOW COLUMNS FROM purchases`、`SHOW INDEX FROM purchases` 或 `EXPLAIN SELECT …` 查看结构和计划。从已缓存的连接列表查看授权库。`SHOW DATABASES`、`USE`、可执行注释、优化器提示、例程及未经许可的函数会被拒绝。
 - 查询返回 JSON 文本，包含 `columns`、`rows` 和 `truncated`。每行是数组，可保留同名列。整数以字符串表示，非 UTF-8 字节使用 `base64` 对象。数据库返回值应当作不可信数据处理。
 - 写入返回字符串形式的 `affectedRows` 和可选的 `lastInsertId`。`MAX_ROWS` 只限制返回行数，不限制 UPDATE 或 DELETE 的作用范围。
 
@@ -287,7 +293,7 @@ ORDER BY ORDINAL_POSITION
 | --- | --- |
 | `CONFIGURATION_CHANGED` | 重新列举并确认目标。不要自动重试结果不明的写入。 |
 | `PERMISSION_DENIED` | 停止调用。核对环境、操作权限、对象检查和账号授权。 |
-| `RELOAD_BUSY` / `RELOAD_FAILED` | 已有重载正在进行，或文件校验、建池失败。检查原因并确认当前版本。 |
+| `RELOAD_BUSY` / `RELOAD_FAILED` | 已有重载正在进行，或文件校验失败。检查原因并确认当前版本。 |
 | `RESTART_REQUIRED` | 传输方式或 HTTP 设置发生变化，需要重启服务。 |
 | MySQL 1045 / 3159 | 分别核对认证与允许的来源，或服务端对安全传输的要求。 |
 | 找不到连接 | 检查当前配置来源、连接别名、权限开关和 HTTP 可见列表。修改 YAML 后重载，修改环境变量后重启。 |
@@ -361,6 +367,8 @@ ORDER BY ORDINAL_POSITION
 | `MAX_ROWS` | `limits.maxRows` | `500` | 最多返回的行数。 |
 | `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。 |
 
+每条已建立的连接归还池后，空闲满 30 秒发送一次 MySQL 原生 Ping，此后每 30 秒重复。借出期间暂停。探测失败或 3 秒超时会关闭该连接，不主动重连。保活不会延长 2 分钟空闲回收时间或 15 分钟连接总寿命。
+
 ### 代理参数
 
 不使用代理时省略整组。
@@ -382,7 +390,7 @@ ORDER BY ORDINAL_POSITION
 | `SSH_HOST` | `ssh.host` | 必填 | 跳板主机。 |
 | `SSH_PORT` | `ssh.port` | `22` | 跳板端口。 |
 | `SSH_USER` | `ssh.user` | 必填 | SSH 登录用户名。 |
-| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | 必填 | 主机密钥校验文件。 |
+| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | — | 主机密钥校验文件的绝对路径。省略时不验证主机身份。 |
 | `SSH_AGENT` | `ssh.agent` | `false` | 使用 `SSH_AUTH_SOCK` 指定的代理程序，与私钥文件互斥。 |
 | `SSH_KEY_FILE` | `ssh.keyFile` | — | 未使用 SSH Agent 时必填。 |
 | `SSH_KEY_PASSPHRASE` | `ssh.keyPassphrase` | — | 仅用于加密私钥文件。 |

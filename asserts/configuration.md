@@ -57,9 +57,9 @@ All token holders can trigger reload. Restart the MCP server after changing tran
 
 | Tool | Arguments | When to call |
 | --- | --- | --- |
-| `list_database_profiles` | `{}` | Discover authorized profiles, revision and reload support before selecting a target or after a stale revision. |
-| `sql_execute` | Required `profile` and `sql`, optional `params` and `revision` | Check the target and permissions, then execute one statement. Use the profile name and revision from the latest successful list or reload. |
-| `reload_database` | `{}`, YAML only | Refresh the startup file on explicit user request. The caller cannot supply a path, credentials or permissions. |
+| `list_database_profiles` | `{}` | Check status on first use, after a connection error, after `CONFIGURATION_CHANGED` or when the user requests status. |
+| `sql_execute` | Required `profile` and `sql`, optional `params` and `revision` | Check the target and permissions, then execute one statement. Use the exact `profiles[].name` and top-level `revision` from the latest successful list or reload. |
+| `reload_database` | `{}`, YAML only | On request, reload YAML to add, remove or update profiles and rebuild connections as needed. The caller cannot supply a path, credentials or permissions. |
 
 For example, rename `dev` to `staging` in the YAML above and keep `prod`. The first successful reload can return the following result.
 
@@ -68,19 +68,25 @@ For example, rename `dev` to `staging` in the YAML above and keep `prod`. The fi
   "revision": 2,
   "reloadSupported": true,
   "profiles": [
-    {"name": "prod", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
-    {"name": "staging", "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
+    {"name": "prod", "available": false, "reason": "ping: connection refused; check the host, port and listener", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
+    {"name": "staging", "available": true, "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
   ],
   "added": ["staging"],
   "updated": [],
   "removed": ["dev"],
   "unchanged": ["prod"],
   "connectionVerified": false,
-  "nextAction": "Replace cached profiles with this list. Use the returned profile name and revision for sql_execute. No additional list call is needed."
+  "nextAction": "Use the returned profiles and revision directly for sql_execute. If the target is missing or unavailable, report it without switching profiles."
 }
 ```
 
-Replace the cached list with `profiles` directly. Each process starts at revision 1. Every successful reload increments it, even with no changes. Omitting `revision` skips stale configuration detection. Reload waits for in-flight operations before switching. Validation or pool setup failures leave the previous configuration active. Connections open on demand. Neither listing nor reloading verifies login.
+Replace the cached list with `profiles` directly. Each process starts at revision 1. Every successful reload increments it, even with no changes. Omitting `revision` skips stale configuration detection. Reload waits for in-flight operations before switching. Invalid configuration or authorization settings leave the previous configuration active.
+
+Tool registration does not require database connectivity. Reuse the latest list and revision across statements and known profiles. Syntax errors and permission denials do not require another list call.
+
+Each pool caches successful and failed health checks for 30 seconds. Concurrent list calls share a pending probe. Idle pings refresh the cache. Expiry does not trigger a list call. Listing probes uncached visible profiles in parallel with a shared three-second timeout. A reload always probes visible pools again. A profile with no usable pool or a failed ping returns `available: false` and a sanitized `reason`. Other profiles stay usable. Reload sets `connectionVerified` to true only if all visible profiles pass. A ping checks connectivity at that moment, without testing SQL permissions.
+
+A valid reload takes effect even if all profiles are unavailable. No failed profile falls back to previous credentials. After an outage, allow up to 30 seconds for a cached failure to expire before checking status again. For `PROFILE_UNAVAILABLE` during pool setup, correct the files or credentials and reload YAML or restart the server.
 
 ## Multiple connections and databases
 
@@ -210,12 +216,12 @@ Choose `socks5`, `http-connect` or `https-connect`. Set `PROXY_USER` and `PROXY_
 }
 ```
 
-Verify the host key beforehand. The default SSH port is 22. Choose one authentication method.
+Omitting `ssh.knownHosts` (environment suffix `SSH_KNOWN_HOSTS`) accepts any host key without reading or updating the system known_hosts file. This allows an impostor to pose as the jump host. For production, supply an absolute path to a file containing the verified host key. A missing file, unknown host or mismatched key fails without fallback. The default SSH port is 22. Choose one authentication method.
 
 - **SSH Agent** — Set `SSH_AGENT=true` and make `SSH_AUTH_SOCK` available to the MCP process.
 - **Key file** — Omit `SSH_AGENT` and set `SSH_KEY_FILE`. For an encrypted key, supply `SSH_KEY_PASSPHRASE` too.
 
-With both groups present, the proxy connects to the jump host, which opens a channel to MySQL. No local forwarding port is needed. A failed hop ends the attempt. MySQL TLS defaults to off. HTTPS proxy certificate and SSH host key checks remain independent. The last hop may be unencrypted.
+With both groups present, the proxy connects to the jump host, which opens a channel to MySQL. No local forwarding port is needed. A failed hop ends the attempt. MySQL TLS defaults to off. HTTPS proxy verification is independent of optional SSH host verification. The last hop may be unencrypted.
 
 ## Streamable HTTP
 
@@ -275,7 +281,7 @@ The tool returns the following JSON as text. Check `truncated` before treating a
 ```
 
 - Supply `sql` as one UTF-8 statement up to 64 KiB. Optional `params` accepts up to 128 positional strings of at most 64 KiB each. Identifiers cannot be bound as values.
-- Use `SHOW TABLES`, `SHOW COLUMNS FROM purchases`, `SHOW INDEX FROM purchases` or `EXPLAIN SELECT …` for inspection. For the allowed databases, call `list_database_profiles`. `SHOW DATABASES`, `USE`, executable comments, optimizer hints, routines and unapproved functions are rejected.
+- Use `SHOW TABLES`, `SHOW COLUMNS FROM purchases`, `SHOW INDEX FROM purchases` or `EXPLAIN SELECT …` for inspection. Check the cached profile list for allowed databases. `SHOW DATABASES`, `USE`, executable comments, optimizer hints, routines and unapproved functions are rejected.
 - Reads return JSON text with `columns`, `rows` and `truncated`. Rows are arrays, preserving duplicate column names. Integers are strings. Non-UTF-8 bytes use a `base64` object. Treat returned values as untrusted data.
 - Writes return `affectedRows` and, when available, `lastInsertId` as strings. `MAX_ROWS` only limits returned rows. It does not restrict the scope of an UPDATE or DELETE.
 
@@ -287,7 +293,7 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | --- | --- |
 | `CONFIGURATION_CHANGED` | List profiles again and confirm the target. Never automatically retry a write with an unknown outcome. |
 | `PERMISSION_DENIED` | Stop. Check the profile, operation, object restrictions and MySQL grants. |
-| `RELOAD_BUSY` / `RELOAD_FAILED` | Another reload is running, or file validation or pool setup failed. Check the cause and active revision. |
+| `RELOAD_BUSY` / `RELOAD_FAILED` | Another reload is running, or file validation failed. Check the cause and active revision. |
 | `RESTART_REQUIRED` | Restart the server after changing transport or HTTP settings. |
 | MySQL 1045 / 3159 | Check authentication and allowed hosts for 1045. Check secure transport requirements for 3159. |
 | A profile is missing | Check the active configuration, permissions and HTTP profile list. Reload YAML or restart after environment changes. |
@@ -361,6 +367,8 @@ Environment flags are independent. A YAML list replaces the defaults. To keep re
 | `MAX_ROWS` | `limits.maxRows` | `500` | Maximum returned rows. |
 | `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. |
 
+Each established connection sends a MySQL protocol ping after 30 seconds in the idle pool and repeats every 30 seconds while idle. It pauses during use. A failed ping or a three-second timeout closes the connection without reconnecting. Keepalive does not extend the two-minute idle limit or the 15-minute connection lifetime.
+
 ### Proxy settings
 
 Omit this group for connections without a proxy.
@@ -382,7 +390,7 @@ Omit this group for connections without SSH.
 | `SSH_HOST` | `ssh.host` | Required | Jump host. |
 | `SSH_PORT` | `ssh.port` | `22` | Jump host port. |
 | `SSH_USER` | `ssh.user` | Required | SSH login name. |
-| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | Required | Host verification file. |
+| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | — | Absolute path to the host verification file. Omission disables host verification. |
 | `SSH_AGENT` | `ssh.agent` | `false` | Use the agent at `SSH_AUTH_SOCK` instead of a key file. |
 | `SSH_KEY_FILE` | `ssh.keyFile` | — | Required unless using SSH Agent. |
 | `SSH_KEY_PASSPHRASE` | `ssh.keyPassphrase` | — | Only for an encrypted key file. |
