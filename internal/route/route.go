@@ -36,7 +36,7 @@ func New(p config.Profile) (Dial, error) {
 	if p.Proxy != nil {
 		var password string
 		if p.Proxy.PasswordEnv != "" {
-			password = os.Getenv(p.Proxy.PasswordEnv)
+			password = p.Proxy.Password()
 			if password == "" {
 				return nil, errors.New("proxy password environment variable is empty")
 			}
@@ -169,7 +169,7 @@ func sshDial(upstream Dial, s config.SSH) (Dial, error) {
 			return nil, fmt.Errorf("read SSH key: %w", err)
 		}
 		if s.KeyPassphraseEnv != "" {
-			passphrase := os.Getenv(s.KeyPassphraseEnv)
+			passphrase := s.Passphrase()
 			if passphrase == "" {
 				return nil, errors.New("SSH key passphrase environment variable is empty")
 			}

@@ -4,56 +4,132 @@
 
 [Project overview](../README.md) · [Quick start](../README.md#quick-start)
 
-Follow the examples in order or jump to [permissions](#sql-permissions), [proxy and SSH](#proxy-and-ssh), [HTTP](#streamable-http), [SQL](#sql-and-results), [troubleshooting](#troubleshooting) or the [variable reference](#environment-variables).
+Choose [YAML](#yaml) or [environment variables](#multiple-connections-and-databases), then review [tool calls](#tool-calls-and-reload). See also [permissions](#sql-permissions), [proxy and SSH](#proxy-and-ssh), [HTTP](#streamable-http), [SQL](#sql-and-results), [troubleshooting](#troubleshooting) or the [variable reference](#environment-variables).
+
+> **Remote connections**  MySQL TLS defaults to off on every route. Use `tls: true` in YAML or set `MCP_MYSQL_PROD_TLS_ENABLED=true` with the appropriate profile alias. Verification failures never downgrade.
+
+## YAML
+
+Use Node.js 20+ with npm optional dependencies enabled. Run `npx -y @acexy/mysql-mcp --version` to verify the launcher. In the Codex example below, set only one MySQL MCP variable. It overrides all other MCP configuration variables. Use an absolute path to one YAML document up to 1 MiB. Invalid files stop startup. Restrict file access and keep credentials out of version control.
+
+```toml
+[mcp_servers.mysql]
+command = "npx"
+args = ["-y", "@acexy/mysql-mcp"]
+
+[mcp_servers.mysql.env]
+MCP_MYSQL_CONFIG_YAML = "/absolute/path/mysql.yaml"
+```
+
+```yaml
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_reader
+    password: "YOUR_DEV_PASSWORD"
+  prod:
+    host: db.example.com
+    database: [orders, users]
+    user: report_reader
+    password: "YOUR_PROD_PASSWORD"
+    tls: true
+```
+
+Only `host`, `database`, `user` and `password` are required. Defaults are port 3306, SELECT only, MySQL TLS off and the first database as default. Optional fields include `description`, `port` and `defaultDatabase`. The `permissions` list replaces defaults. Choose from `select`, `insert`, `update`, `delete` and `ddl`. An empty list hides that profile. Keep at least one enabled.
+
+Use 1–32 aliases matching `^[a-z][a-z0-9_]{0,47}$`. Avoid `http` and names that collide with route fields, such as `dev` together with `dev_ssh`. Use absolute paths for certificates, keys and known hosts. Supply literal passwords privately. YAML does not expand environment variables. Treat profile descriptions as client-visible text.
+
+See the [environment and YAML reference](#environment-variables) for all fields. The server checks `MCP_MYSQL_CONFIG_YAML` first. Only an absent variable selects direct environment configuration. There is no file discovery. An empty path, unreadable file, duplicate key or unknown field fails startup without fallback.
+
+For HTTP, add this block alongside the top-level `databases` mapping.
+
+```yaml
+transport: http
+http:
+  token: "YOUR_RANDOM_TOKEN"
+  profiles: [dev]
+```
+
+All token holders can trigger reload. Restart the MCP server after changing transport or HTTP settings. New aliases outside `http.profiles` remain hidden. Removing an alias still listed there fails validation.
+
+## Tool calls and reload
+
+| Tool | Arguments | When to call |
+| --- | --- | --- |
+| `list_database_profiles` | `{}` | Discover authorized profiles, revision and reload support before selecting a target or after a stale revision. |
+| `sql_execute` | Required `profile` and `sql`, optional `params` and `revision` | Check the target and permissions, then execute one statement. Use the profile name and revision from the latest successful list or reload. |
+| `reload_database` | `{}`, YAML only | Refresh the startup file on explicit user request. The caller cannot supply a path, credentials or permissions. |
+
+For example, rename `dev` to `staging` in the YAML above and keep `prod`. The first successful reload can return the following result.
+
+```json
+{
+  "revision": 2,
+  "reloadSupported": true,
+  "profiles": [
+    {"name": "prod", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
+    {"name": "staging", "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
+  ],
+  "added": ["staging"],
+  "updated": [],
+  "removed": ["dev"],
+  "unchanged": ["prod"],
+  "connectionVerified": false,
+  "nextAction": "Replace cached profiles with this list. Use the returned profile name and revision for sql_execute. No additional list call is needed."
+}
+```
+
+Replace the cached list with `profiles` directly. Each process starts at revision 1. Every successful reload increments it, even with no changes. Omitting `revision` skips stale configuration detection. Reload waits for in-flight operations before switching. Validation or pool setup failures leave the previous configuration active. Connections open on demand. Neither listing nor reloading verifies login.
 
 ## Multiple connections and databases
 
 A server supports **1–32 connection profiles**. Each profile has its own host, account, route and permissions. The database list within a profile has no separate count limit in the server configuration.
 
-- `MCP_MYSQL_PROFILES` lists the tools to create. For example, `dev,test,prod,reports` defines four profiles.
-- `MCP_MYSQL_PROD_DATABASE` lists the databases accessible through `mysql_prod_execute` on one instance. The first is the default unless you set `MCP_MYSQL_PROD_DEFAULT_DATABASE`.
+- `MCP_MYSQL_PROFILES` lists the available profiles. For example, `dev,test,prod,reports` defines four profiles.
+- `MCP_MYSQL_PROD_DATABASE` lists the databases accessible through `prod` on one instance. The first is the default unless you set `MCP_MYSQL_PROD_DEFAULT_DATABASE`.
 
-Replace the JSON client's [quick start](../README.md#quick-start) `env` object with the example below. Keep only the aliases you need and remove the variables for unused profiles. All profiles start read-only.
+For direct environment configuration, remove `MCP_MYSQL_CONFIG_YAML` and use the following `env` object. Keep only the aliases you need and remove the variables for unused profiles. All profiles start read-only.
 
 ```json
 {
   "MCP_MYSQL_PROFILES": "dev,test,prod,reports",
   "MCP_MYSQL_DEV_HOST": "127.0.0.1",
-  "MCP_MYSQL_DEV_PORT": "3306",
   "MCP_MYSQL_DEV_DATABASE": "shop_dev",
   "MCP_MYSQL_DEV_USER": "shop_reader",
   "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD",
-  "MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS": "true",
   "MCP_MYSQL_DEV_DESCRIPTION": "Local development",
   "MCP_MYSQL_TEST_HOST": "test.example.com",
+  "MCP_MYSQL_TEST_TLS_ENABLED": "true",
   "MCP_MYSQL_TEST_DATABASE": "shop_test",
   "MCP_MYSQL_TEST_USER": "test_reader",
   "MCP_MYSQL_TEST_PASSWORD": "YOUR_TEST_PASSWORD",
   "MCP_MYSQL_PROD_HOST": "db.example.com",
+  "MCP_MYSQL_PROD_TLS_ENABLED": "true",
   "MCP_MYSQL_PROD_DATABASE": "orders,users,payment",
-  "MCP_MYSQL_PROD_DEFAULT_DATABASE": "orders",
   "MCP_MYSQL_PROD_USER": "report_reader",
   "MCP_MYSQL_PROD_PASSWORD": "YOUR_PROD_PASSWORD",
   "MCP_MYSQL_PROD_DESCRIPTION": "Read-only order reports",
   "MCP_MYSQL_REPORTS_HOST": "reports.example.com",
+  "MCP_MYSQL_REPORTS_TLS_ENABLED": "true",
   "MCP_MYSQL_REPORTS_DATABASE": "analytics,metrics",
   "MCP_MYSQL_REPORTS_USER": "analytics_reader",
   "MCP_MYSQL_REPORTS_PASSWORD": "YOUR_REPORTS_PASSWORD"
 }
 ```
 
-| Tool | Default database | Accessible databases |
+| Profile | Default database | Accessible databases |
 | --- | --- | --- |
-| `mysql_dev_execute` | `shop_dev` | `shop_dev` |
-| `mysql_test_execute` | `shop_test` | `shop_test` |
-| `mysql_prod_execute` | `orders` | `orders`, `users`, `payment` |
-| `mysql_reports_execute` | `analytics` | `analytics`, `metrics` |
+| `dev` | `shop_dev` | `shop_dev` |
+| `test` | `shop_test` | `shop_test` |
+| `prod` | `orders` | `orders`, `users`, `payment` |
+| `reports` | `analytics` | `analytics`, `metrics` |
 
-In the production tool, `FROM purchases` resolves to `orders.purchases`. You can join `users.customers` in the same statement. A reference to `shop_dev` is denied even though a separate tool can access it. Use separate profiles on the same host if databases need different permissions.
+In the production profile, `FROM purchases` resolves to `orders.purchases`. You can join `users.customers` in the same statement. A reference to `shop_dev` is denied even though a separate profile can access it. Use separate profiles on the same host if databases need different permissions.
 
 ### Compare schemas across environments
 
-Assume development and production each have a `purchases` table. Ask the assistant to run the same statement once with `mysql_dev_execute` and once with `mysql_prod_execute`. Each tool resolves the table in its own default database.
+Assume development and production each have a `purchases` table. Ask the assistant to run the same statement once with `dev` and once with `prod`. Each profile resolves the table in its own default database.
 
 ```sql
 SHOW INDEX FROM purchases;
@@ -61,10 +137,11 @@ SHOW INDEX FROM purchases;
 
 ### Join databases on the production server
 
-The production profile lists `orders`, `users` and `payment`. If those tables exist, send this input to `mysql_prod_execute`. Each SQL statement is scoped to one profile.
+The production profile lists `orders`, `users` and `payment`. If those tables exist, send this input to `sql_execute`. Each SQL statement is scoped to one profile.
 
 ```json
 {
+  "profile": "prod",
   "sql": "SELECT p.id, c.name FROM orders.purchases p JOIN users.customers c ON c.id = p.customer_id WHERE p.id = ?",
   "params": [
     "42"
@@ -74,7 +151,7 @@ The production profile lists `orders`, `users` and `payment`. If those tables ex
 
 ## SQL permissions
 
-Merge this entry into the `env` object above and restart. Only `mysql_dev_execute` gains UPDATE. INSERT, DELETE and DDL remain off. The production tool stays read-only. All databases within a profile share the same policy.
+Merge this entry into the `env` object above and restart. Only `dev` gains UPDATE. INSERT, DELETE and DDL remain off. The production profile stays read-only. All databases within a profile share the same policy.
 
 ```json
 {
@@ -82,20 +159,15 @@ Merge this entry into the `env` object above and restart. Only `mysql_dev_execut
 }
 ```
 
-Use the `MCP_MYSQL_DEV_` prefix for the development tool. Replace `DEV` with `PROD` for production.
+Use the `MCP_MYSQL_DEV_` prefix for the development profile. Replace `DEV` with `PROD` for production.
 
-| Suffix | Default | Meaning |
-| --- | --- | --- |
-| `ALLOW_SELECT` | `true` | Queries and supported metadata statements. |
-| `ALLOW_INSERT` | `false` | Insert rows. |
-| `ALLOW_UPDATE` | `false` | Update rows. |
-| `ALLOW_DELETE` | `false` | Delete rows. |
-| `ALLOW_DDL` | `false` | Selected table and index changes. |
+In YAML, set `permissions: [select, update]` under `dev`. See the [environment and YAML reference](#environment-variables).
 
-Disable all five to hide a profile. At least one tool must remain enabled. Compound statements require all relevant permissions.
+Disable all five to hide a profile. At least one profile must remain enabled. Compound statements require all relevant permissions.
 
 | SQL | Required flags (omit `ALLOW_` here) |
 | --- | --- |
+| `UPDATE` / `DELETE` (multi-table) | UPDATE or DELETE, plus SELECT |
 | `INSERT … SELECT` | INSERT + SELECT |
 | `INSERT … ON DUPLICATE KEY UPDATE` | INSERT + UPDATE |
 | `REPLACE` | INSERT + DELETE |
@@ -132,7 +204,6 @@ Choose `socks5`, `http-connect` or `https-connect`. Set `PROXY_USER` and `PROXY_
 ```json
 {
   "MCP_MYSQL_PROD_SSH_HOST": "jump.example.com",
-  "MCP_MYSQL_PROD_SSH_PORT": "22",
   "MCP_MYSQL_PROD_SSH_USER": "tunnel",
   "MCP_MYSQL_PROD_SSH_KNOWN_HOSTS": "/absolute/path/to/known_hosts",
   "MCP_MYSQL_PROD_SSH_AGENT": "true"
@@ -144,11 +215,11 @@ Verify the host key beforehand. The default SSH port is 22. Choose one authentic
 - **SSH Agent** — Set `SSH_AGENT=true` and make `SSH_AUTH_SOCK` available to the MCP process.
 - **Key file** — Omit `SSH_AGENT` and set `SSH_KEY_FILE`. For an encrypted key, supply `SSH_KEY_PASSPHRASE` too.
 
-With both groups present, the proxy connects to the jump host, which opens a channel to MySQL. No local forwarding port is needed. A failed hop ends the attempt. MySQL TLS remains mandatory along both routes.
+With both groups present, the proxy connects to the jump host, which opens a channel to MySQL. No local forwarding port is needed. A failed hop ends the attempt. MySQL TLS defaults to off. HTTPS proxy certificate and SSH host key checks remain independent. The last hop may be unencrypted.
 
 ## Streamable HTTP
 
-For Streamable HTTP, start the server as a separate process. Keep the database variables from the multi-profile example in its environment. Add the following settings to expose only the development tool.
+For Streamable HTTP, start the server as a separate process. Keep the database variables from the multi-profile example in its environment. Add the following settings to expose only the development profile.
 
 ```json
 {
@@ -158,23 +229,17 @@ For Streamable HTTP, start the server as a separate process. Keep the database v
 }
 ```
 
-Start `npx -y @acexy/mysql-mcp` and connect the client to `http://127.0.0.1:8080/mcp`. Send `Authorization: Bearer YOUR_RANDOM_TOKEN` with every request. Use a unique random token. All holders see the same tools. For stdio, omit the HTTP settings.
+Run `npx -y @acexy/mysql-mcp` with the server configuration and connect the client to `http://127.0.0.1:8080/mcp`. Send `Authorization: Bearer YOUR_RANDOM_TOKEN` with every request. Use a unique random token. All holders see the same tools. For stdio, omit the HTTP settings.
 
-| Variable | Default | Rule |
-| --- | --- | --- |
-| `MCP_MYSQL_HTTP_TOKEN` | Required | Bearer token, no whitespace. |
-| `MCP_MYSQL_HTTP_PROFILES` | Required | Comma-separated subset of configured aliases. |
-| `MCP_MYSQL_HTTP_HOST` | `127.0.0.1` | Numeric loopback only. The request Host must match the listener address and port. |
-| `MCP_MYSQL_HTTP_PORT` | `8080` | 1–65535 |
-| `MCP_MYSQL_HTTP_PATH` | `/mcp` | Fixed endpoint without query parameters. |
-| `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | Empty | Exact comma-separated origins such as `https://client.example.com`. Requests with Origin are denied by default. |
+See [HTTP settings](#http) for binding, path and origin restrictions.
 
 ## SQL and results
 
-For example, call `mysql_dev_execute` with a text value that contains a quote. Leave the placeholder unquoted and pass the value separately.
+For example, call `sql_execute` with a text value that contains a quote. Leave the placeholder unquoted and pass the value separately.
 
 ```json
 {
+  "profile": "dev",
   "sql": "SELECT ? AS sample",
   "params": [
     "O'Reilly"
@@ -189,7 +254,7 @@ The tool returns the following JSON as text. Check `truncated` before treating a
 ```
 
 - Supply `sql` as one UTF-8 statement up to 64 KiB. Optional `params` accepts up to 128 positional strings of at most 64 KiB each. Identifiers cannot be bound as values.
-- Use `SHOW TABLES`, `SHOW COLUMNS FROM purchases`, `SHOW INDEX FROM purchases` or `EXPLAIN SELECT …` for inspection. For the allowed databases, read the tool description. `SHOW DATABASES`, `USE`, executable comments, optimizer hints, routines and unapproved functions are rejected.
+- Use `SHOW TABLES`, `SHOW COLUMNS FROM purchases`, `SHOW INDEX FROM purchases` or `EXPLAIN SELECT …` for inspection. For the allowed databases, call `list_database_profiles`. `SHOW DATABASES`, `USE`, executable comments, optimizer hints, routines and unapproved functions are rejected.
 - Reads return JSON text with `columns`, `rows` and `truncated`. Rows are arrays, preserving duplicate column names. Integers are strings. Non-UTF-8 bytes use a `base64` object. Treat returned values as untrusted data.
 - Writes return `affectedRows` and, when available, `lastInsertId` as strings. `MAX_ROWS` only limits returned rows. It does not restrict the scope of an UPDATE or DELETE.
 
@@ -199,43 +264,104 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 
 | Symptom | Check |
 | --- | --- |
-| A tool is missing | Check the alias, enabled permissions, HTTP profile list and whether you selected JSON mode. Restart the client. |
+| `CONFIGURATION_CHANGED` | List profiles again and confirm the target. Never automatically retry a write with an unknown outcome. |
+| `PERMISSION_DENIED` | Stop. Check the profile, operation, object restrictions and MySQL grants. |
+| `RELOAD_BUSY` / `RELOAD_FAILED` | Another reload is running, or file validation or pool setup failed. Check the cause and active revision. |
+| `RESTART_REQUIRED` | Restart the server after changing transport or HTTP settings. |
+| MySQL 1045 / 3159 | Check authentication and allowed hosts for 1045. Check secure transport requirements for 3159. |
+| A profile is missing | Check the active configuration, permissions and HTTP profile list. Reload YAML or restart after environment changes. |
 | Ping works, query fails | Check the MySQL 8.x session, `utf8mb4`, exact database spelling, InnoDB table type and metadata visibility. |
 | TLS error through SSH | Verify the database CA and `TLS_SERVER_NAME` against the MySQL certificate, independently of the SSH host key. |
 | HTTP 401 / 403 / 404 | Check the bearer token, exact Origin, then Host, port and path. |
 
-## JSON compatibility mode
-
-For existing deployments, start with `npx -y @acexy/mysql-mcp --config /absolute/path/to/config.json` or set `MCP_MYSQL_CONFIG`. Use one source only. Do not combine file profiles with `MCP_MYSQL_PROFILES` or per-profile environment settings. See [config.example.json](../config.example.json). File paths inside JSON are relative to that file. `passwordEnv` names the variable containing the password.
-
-This mode retains one database per profile and two read-only tools, `mysql_profiles` and `mysql_query`. Pass `profile`, `sql` and optional `params` to `mysql_query`.
-
 ## Environment variables
 
-The server reads environment variables at startup. Restart after changes. All values in a client `env` object are strings. Omit unused settings. Empty values, unknown `MCP_MYSQL_*` keys and ambiguous names fail startup. Use only lowercase `true` and `false` for booleans.
+For direct environment configuration, omit `MCP_MYSQL_CONFIG_YAML`. The server reads variables at startup. Restart after changes. All values in a client `env` object are strings. Omit unused settings. Empty values, unknown `MCP_MYSQL_*` keys and ambiguous names fail startup. Use only lowercase `true` and `false` for booleans.
 
-| Global variable | Default | Meaning |
-| --- | --- | --- |
-| `MCP_MYSQL_PROFILES` | Required | 1–32 distinct comma-separated aliases in environment mode. |
-| `MCP_MYSQL_TRANSPORT` | `stdio` | `stdio` or `http`. |
-| `MCP_MYSQL_LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. Logs go to stderr. |
-| `MCP_MYSQL_CONFIG` | — | Absolute path for [JSON compatibility mode](#json-compatibility-mode). |
+Use comma-separated lists in environment variables and sequences in YAML. Use absolute file paths, ports from 1 to 65535, positive integer limits and positive Go durations such as `500ms` or `15s`. Omit optional settings marked — when unused.
 
-Aliases match `^[a-z][a-z0-9_]{0,47}$`. The alias `http` is reserved. Use the uppercase alias in variable names. For `prod`, prefix every suffix below with `MCP_MYSQL_PROD_`. Avoid aliases such as `dev` and `dev_ssh` together because both can produce `MCP_MYSQL_DEV_SSH_HOST`.
+| Variable | YAML | Default | Meaning |
+| --- | --- | --- | --- |
+| `MCP_MYSQL_CONFIG_YAML` | — | — | Absolute path to the only configuration file. |
+| `MCP_MYSQL_TRANSPORT` | `transport` | `stdio` | Select stdio or Streamable HTTP (`http`). |
+| `MCP_MYSQL_PROFILES` | `databases` | Required | 1–32 distinct aliases. Use mapping keys in YAML. |
 
-| Suffix | Default | Meaning |
-| --- | --- | --- |
-| `DESCRIPTION` | Alias | Client-visible text. Keep secrets out. |
-| `HOST` | Required | MySQL host without scheme or port. |
-| `PORT` | 3306 | TCP port, 1–65535. |
-| `DATABASE` | Required | Exact database names separated by commas. No wildcards, duplicate entries or system databases. |
-| `DEFAULT_DATABASE` | First entry | Must belong to `DATABASE`. |
-| `USER`, `PASSWORD` | Required | MySQL credentials. Usernames do not change policy. |
-| `TLS_CA_FILE` | System roots | Absolute path to a trusted CA bundle in PEM format. |
-| `TLS_SERVER_NAME` | `HOST` | Expected MySQL certificate name. |
-| `LOCAL_WITHOUT_TLS` | `false` | Only for direct numeric loopback. Incompatible with TLS options, proxy or SSH. |
-| `CONNECT_TIMEOUT` | `8s` | Dial timeout. |
-| `QUERY_TIMEOUT` | `15s` | Includes waiting for a connection and reading rows. |
-| `MAX_OPEN_CONNS` | 4 | Pool limit per profile. |
-| `MAX_ROWS` | 500 | Maximum rows returned. |
-| `MAX_RESULT_BYTES` | 524288 | Inner result JSON budget in bytes, excluding the MCP envelope. |
+### HTTP
+
+Only for `transport: http`. Omit the entire group for stdio.
+
+| Variable | YAML | Default | Meaning |
+| --- | --- | --- | --- |
+| `MCP_MYSQL_HTTP_TOKEN` | `http.token` | Required | Bearer token without whitespace. |
+| `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | Required | List of aliases visible to token holders. |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | Numeric loopback only. Request Host must match the listener and port. |
+| `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | Listener port. |
+| `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | Absolute endpoint path without query or fragment. |
+| `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | Exact origins such as `https://client.example.com`. Requests with Origin are denied by default. |
+
+Use uppercase aliases in variable names. For `prod`, prefix each suffix below with `MCP_MYSQL_PROD_`. Profiles do not inherit settings from each other. YAML paths are relative to `databases.prod`. For example, `limits.maxRows` means `maxRows` nested under `limits`.
+
+### MySQL
+
+Database names are case-sensitive and limited to 64 characters. Exclude duplicates, wildcards and system databases (`mysql`, `sys`, `information_schema`, `performance_schema`). A custom CA or server name enables TLS. Explicit `false` with either option fails validation.
+
+| Suffix | YAML | Default | Meaning |
+| --- | --- | --- | --- |
+| `HOST` | `host` | Required | MySQL host without scheme or port. |
+| `PORT` | `port` | `3306` | MySQL port. |
+| `USER` | `user` | Required | MySQL username. |
+| `PASSWORD` | `password` | Required | MySQL password. |
+| `DATABASE` | `database` | Required | Exact names. YAML accepts one name or a list. |
+| `DEFAULT_DATABASE` | `defaultDatabase` | First entry | Must be one of the allowed names. |
+| `DESCRIPTION` | `description` | Alias | Visible to clients. Keep secrets out. |
+| `TLS_ENABLED` | `tls` | `false` | Use `tls: true` or `tls.enabled` in a mapping to enable verified MySQL TLS. |
+| `TLS_CA_FILE` | `tls.caFile` | System roots | PEM trust bundle replacing system roots. |
+| `TLS_SERVER_NAME` | `tls.serverName` | `HOST` | Expected name on the MySQL certificate. |
+
+### Permissions
+
+Environment flags are independent. A YAML list replaces the defaults. To keep reads when enabling updates, use `permissions: [select, update]`.
+
+| Suffix | YAML | Default | Meaning |
+| --- | --- | --- | --- |
+| `ALLOW_SELECT` | `permissions: [select]` | `true` | Queries and supported metadata statements. |
+| `ALLOW_INSERT` | `permissions: [insert]` | `false` | Insert rows. |
+| `ALLOW_UPDATE` | `permissions: [update]` | `false` | Update rows. |
+| `ALLOW_DELETE` | `permissions: [delete]` | `false` | Delete rows. |
+| `ALLOW_DDL` | `permissions: [ddl]` | `false` | Supported table and index changes. |
+
+### Limits
+
+| Suffix | YAML | Default | Meaning |
+| --- | --- | --- | --- |
+| `CONNECT_TIMEOUT` | `limits.connectTimeout` | `8s` | Dial timeout. |
+| `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | Includes waiting for a connection and reading results. |
+| `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | Maximum open connections per pool. |
+| `MAX_ROWS` | `limits.maxRows` | `500` | Maximum returned rows. |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. |
+
+### Proxy settings
+
+Omit this group for connections without a proxy.
+
+| Suffix | YAML | Default | Meaning |
+| --- | --- | --- | --- |
+| `PROXY_TYPE` | `proxy.type` | Required | `socks5`, `http-connect` or `https-connect`. |
+| `PROXY_HOST` | `proxy.host` | Required | Proxy host. |
+| `PROXY_PORT` | `proxy.port` | Required | Proxy port. |
+| `PROXY_USER` | `proxy.user` | — | Supply with password. Forbidden for `http-connect`. |
+| `PROXY_PASSWORD` | `proxy.password` | — | Supply with username. |
+
+### SSH
+
+Omit this group for connections without SSH.
+
+| Suffix | YAML | Default | Meaning |
+| --- | --- | --- | --- |
+| `SSH_HOST` | `ssh.host` | Required | Jump host. |
+| `SSH_PORT` | `ssh.port` | `22` | Jump host port. |
+| `SSH_USER` | `ssh.user` | Required | SSH login name. |
+| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | Required | Host verification file. |
+| `SSH_AGENT` | `ssh.agent` | `false` | Use the agent at `SSH_AUTH_SOCK` instead of a key file. |
+| `SSH_KEY_FILE` | `ssh.keyFile` | — | Required unless using SSH Agent. |
+| `SSH_KEY_PASSPHRASE` | `ssh.keyPassphrase` | — | Only for an encrypted key file. |

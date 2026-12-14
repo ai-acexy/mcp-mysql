@@ -19,9 +19,24 @@ function run(command, args, options = {}) {
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(command + ' exited with code ' + result.status);
 }
-async function common(out) {
+function nativeReadme(name, target) {
+  return [
+    '# ' + name,
+    'Native binary for **MySQL MCP Server** on `' + target + '`.',
+    'npm installs this package automatically as an optional dependency of ' +
+      '[@acexy/mysql-mcp](https://www.npmjs.com/package/@acexy/mysql-mcp). ' +
+      'You do not need to install it directly.',
+    '## Getting started',
+    '```sh\nnpx -y @acexy/mysql-mcp\n```',
+    'See the [main package](https://www.npmjs.com/package/@acexy/mysql-mcp) ' +
+      'for installation, configuration and usage, or visit the [GitHub repository](' +
+      wrapper.homepage.split('#')[0] + ').'
+  ].join('\n\n') + '\n';
+}
+
+async function common(out, documentation) {
   await mkdir(out, { recursive: true });
-  await writeFile(join(out, 'README.md'), readme);
+  await writeFile(join(out, 'README.md'), documentation);
   await cp(join(root, 'LICENSE'), join(out, 'LICENSE'));
 }
 if (!flag) {
@@ -33,7 +48,7 @@ if (!flag) {
     const out = join(npmRoot, target);
     const executable = os === 'win32' ? 'bin/mysql-mcp.exe' : 'bin/mysql-mcp';
     const bin = join(out, executable);
-    await common(out);
+    await common(out, nativeReadme(name, target));
     await mkdir(dirname(bin), { recursive: true });
     run('go', ['build', '-mod=readonly', '-trimpath', '-ldflags', '-s -w -X main.version=' + version,
       '-o', bin, './cmd/mysql-mcp'], {
@@ -50,7 +65,7 @@ if (!flag) {
   }
 }
 const npm = join(npmRoot, 'wrapper');
-await common(npm);
+await common(npm, readme);
 await cp(join(root, 'npm/bin.cjs'), join(npm, 'bin.cjs'));
 await chmod(join(npm, 'bin.cjs'), 0o755);
 await writeFile(join(npm, 'package.json'), JSON.stringify(wrapper, null, 2) + '\n');

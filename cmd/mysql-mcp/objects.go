@@ -31,7 +31,7 @@ const writeSQL = `SELECT
  WHERE (CONSTRAINT_SCHEMA=? AND TABLE_NAME=?) OR (UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=?))`
 
 func verifyObjects(ctx context.Context, x executor, plan query.Plan) error {
-	denied := errors.New("cannot verify table or side effects")
+	denied := errors.New("PERMISSION_DENIED: cannot verify table access or side effects. Check metadata visibility, InnoDB and write restrictions.")
 	for _, t := range plan.Tables {
 		d, n := t.Database, t.Table
 		check := func() bool {

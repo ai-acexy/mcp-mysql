@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"database/sql"
+	"encoding/json"
 	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"net/http"
@@ -40,11 +40,11 @@ func TestHTTPBoundary(t *testing.T) {
 func TestTools(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	spec := config.Config{Environment: true, Profiles: map[string]config.Profile{
+	spec := config.Config{Profiles: map[string]config.Profile{
 		"prod": {Database: "a", Databases: []string{"a", "b"}, Allow: config.Permissions{Select: true}},
 		"dev":  {Database: "c", Databases: []string{"c"}, Allow: config.Permissions{Insert: true}},
 	}}
-	server := newServer(spec, map[string]*sql.DB{}, []string{"dev", "prod"})
+	server := newServer(&databaseRuntime{spec: spec, revision: 1})
 	st, ct := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(ctx, st, nil)
 	if err != nil {
@@ -66,18 +66,41 @@ func TestTools(t *testing.T) {
 	}
 	for _, tool := range result.Tools {
 		switch tool.Name {
-		case "mysql_prod_execute":
-			if !tool.Annotations.ReadOnlyHint || !strings.Contains(tool.Description, "a, b") {
-				t.Error(tool.Description)
+		case "list_database_profiles":
+			if !tool.Annotations.ReadOnlyHint {
+				t.Error(tool.Name)
 			}
-		case "mysql_dev_execute":
-			if tool.Annotations.ReadOnlyHint || !strings.Contains(tool.Description, "INSERT") {
-				t.Error(tool.Description)
+		case "sql_execute":
+			if tool.Annotations != nil && tool.Annotations.ReadOnlyHint {
+				t.Error(tool.Name)
 			}
 		default:
 			t.Error(tool.Name)
 		}
 	}
+	data := callMCP(t, cs, "list_database_profiles", map[string]any{}, false)
+	var profiles profileList
+	if json.Unmarshal([]byte(data), &profiles) != nil || len(profiles.Profiles) != 2 || profiles.Profiles[0].Permissions[0] != "INSERT" || profiles.Profiles[1].Databases[1] != "b" || profiles.ReloadSupported {
+		t.Fatal(data)
+	}
+	if msg := callMCP(t, cs, "sql_execute", map[string]any{"profile": "hidden", "sql": "SELECT 1"}, true); !strings.Contains(msg, "PERMISSION_DENIED") {
+		t.Error(msg)
+	}
+}
+
+func callMCP(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any, fail bool) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil || len(out.Content) == 0 {
+		t.Fatal(name, err)
+	}
+	msg := out.Content[0].(*mcp.TextContent).Text
+	if out.IsError != fail {
+		t.Fatalf("%s unexpected result: %s", name, msg)
+	}
+	return msg
 }
 
 func TestStdioChild(t *testing.T) {
@@ -108,14 +131,14 @@ func TestTransports(t *testing.T) {
 		}
 		defer session.Close()
 		result, err := session.ListTools(ctx, nil)
-		if err != nil || len(result.Tools) != 1 || result.Tools[0].Name != "mysql_dev_execute" {
+		if err != nil || len(result.Tools) != 2 || result.Tools[0].Name != "list_database_profiles" || result.Tools[1].Name != "sql_execute" {
 			t.Fatal("tool discovery", err)
 		}
 	}
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStdioChild$")
 	cmd.Env = []string{"MCP_TEST_CHILD=1", "MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.invalid", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_DATABASE=orders,users", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
 	check(&mcp.CommandTransport{Command: cmd})
-	server := newServer(config.Config{Environment: true, Profiles: map[string]config.Profile{"dev": {Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}}}, nil, []string{"dev"})
+	server := newServer(&databaseRuntime{revision: 1, spec: config.Config{Profiles: map[string]config.Profile{"dev": {Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}}}})
 	ts := httptest.NewUnstartedServer(nil)
 	ts.Config.Handler = httpHandler(server, &config.HTTP{Address: ts.Listener.Addr().String(), Path: "/mcp", Token: "placeholder"})
 	ts.Start()

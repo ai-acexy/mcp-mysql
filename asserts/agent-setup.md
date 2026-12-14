@@ -1,40 +1,100 @@
-# Configure MySQL MCP for the agent you are running in
+# Configure MySQL MCP in my current client
 
-Help me configure `@acexy/mysql-mcp` in my current MCP client. Respond in my language. Generate a working client configuration with the narrowest access I requested. Follow my workspace rules and preserve existing settings.
+Generate a minimal configuration for `@acexy/mysql-mcp`. Respond in my language. Follow my workspace rules, prefer project scope and preserve unrelated settings. Use the local `asserts/configuration.md` or the [configuration reference](https://github.com/ai-acexy/mcp-mysql/blob/main/asserts/configuration.md#environment-variables) for exact field names, defaults and required combinations.
 
-## Identify the client and scope
+## Choose the setup
 
-1. Identify the host client, operating system, supported MCP transports, and configuration format. Check the client's current documentation or built-in help if needed. If you cannot tell which client I use or where it loads MCP settings, ask. Do not guess a file path or assume all JSON clients use the same schema.
-2. Prefer project scope when supported. Confirm the destination before changing user-wide settings. Inspect only the relevant, authorized configuration. Do not read credential files or print existing secrets.
-3. Ask once for missing non-secret details. For each connection, collect an alias, MySQL host, port (default 3306), exact database names, optional default database, username, and any required TLS, proxy or SSH settings. Offer read-only access by default. Ask which operations to enable only if I request writes. Never ask me to paste a password, token or private key into chat.
+1. Identify the client, OS, configuration location and supported transport. Use one stdio server named `mysql` for all profiles unless I request HTTP. Confirm the destination before changing user-wide settings.
+2. Use my requested configuration source. If unspecified, prefer **YAML** for live updates or **direct environment variables** when the client manages credentials. Generate only the chosen setup. TOML and JSON below are client configuration formats.
+3. Ask together for missing non-secret details. Collect each profile's alias, MySQL host, exact database names and username. Ask about a nonstandard port, default database, writes, proxy or SSH only when relevant. Never ask me to paste secrets into chat. Use placeholders and explain how to fill them privately.
+4. Use Node.js 20+ with npm optional dependencies enabled. Verify the launcher with `npx -y @acexy/mysql-mcp --version`. Configure `npx` with `["-y", "@acexy/mysql-mcp"]` and adapt the entry to the actual client schema.
 
-## Generate the configuration
+## Rules for both sources
 
-Use the [configuration guide](https://github.com/ai-acexy/mcp-mysql/blob/main/asserts/configuration.md) for supported variables, routing and permission requirements. If a local checkout is available, use the matching version of `asserts/configuration.md`.
+- Use 1–32 unique aliases matching `^[a-z][a-z0-9_]{0,47}$`. Avoid the reserved name `http` and collisions such as `dev` with `dev_ssh`.
+- Default to port 3306 and the first listed database. An explicit default must belong to the list. Exclude wildcards, duplicates and system databases. Split databases into separate profiles if they require different permissions.
+- Start with SELECT only. Enable writes only on explicit request and check the [permission requirements](https://github.com/ai-acexy/mcp-mysql/blob/main/asserts/configuration.md#sql-permissions). Profiles have independent defaults. Never change MySQL grants or schemas during setup.
+- MySQL TLS defaults to off on every route. Recommend verified TLS for remote connections. A CA file or server name automatically enables TLS and conflicts with explicit `false`. Use absolute paths for certificates, keys and known hosts. Preserve proxy and SSH verification. Never bypass a failed hop.
+- Omit unused options and empty values. Keep secrets out of descriptions, arguments, shared files, logs and responses. Only inspect authorized settings. Do not read credential files.
 
-- For stdio, register one server called `mysql` with command `npx` and arguments `["-y", "@acexy/mysql-mcp"]`. Use Node.js 20+ with npm optional dependencies enabled. Keep all profiles in this one server.
-- For Codex, use `[mcp_servers.mysql]` for the command, arguments and forwarded `env_vars`, and `[mcp_servers.mysql.env]` for literal settings. For a client using `mcpServers`, merge a `mysql` entry with `command`, `args` and `env`. Adapt these examples to the actual client.
-- Set `MCP_MYSQL_PROFILES` to 1–32 unique comma-separated aliases such as `dev,prod`. Use lowercase aliases matching `^[a-z][a-z0-9_]{0,47}$`. Avoid `http` and ambiguous combinations such as `dev` and `dev_ssh`.
-- For each alias, use its uppercase prefix. For example, a read-only development profile needs these environment values plus a password supplied separately.
+## YAML with live reload
+
+Generate **two artifacts** for stdio. Provide the client entry and a private YAML template at the exact absolute path referenced by that entry. Set only `MCP_MYSQL_CONFIG_YAML` for MySQL MCP. It takes precedence over every other MySQL MCP setting, including credentials and transport. An empty path or invalid file fails startup without fallback.
+
+Codex `config.toml` example
+
+```toml
+[mcp_servers.mysql]
+command = "npx"
+args = ["-y", "@acexy/mysql-mcp"]
+
+[mcp_servers.mysql.env]
+MCP_MYSQL_CONFIG_YAML = "/absolute/path/mysql.yaml"
+```
+
+For a client using `mcpServers`, such as Claude Code, use this equivalent entry. Generate only the format my client needs.
 
 ```json
 {
-  "MCP_MYSQL_PROFILES": "dev",
-  "MCP_MYSQL_DEV_HOST": "db.example.com",
-  "MCP_MYSQL_DEV_PORT": "3306",
-  "MCP_MYSQL_DEV_DATABASE": "orders,users",
-  "MCP_MYSQL_DEV_USER": "shop_reader"
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": ["-y", "@acexy/mysql-mcp"],
+      "env": { "MCP_MYSQL_CONFIG_YAML": "/absolute/path/mysql.yaml" }
+    }
+  }
 }
 ```
 
-- Supply `MCP_MYSQL_DEV_PASSWORD` through a client-supported secret reference or forwarded environment variable. In Codex, use `env_vars = ["MCP_MYSQL_DEV_PASSWORD"]` in the server table. If forwarding is unavailable, use a clearly marked placeholder in a private template and tell me how to populate it locally. Never put real secrets in arguments, shared files or logs. Do not assume shell interpolation works inside JSON.
-- The first database is the default unless `DEFAULT_DATABASE` is set to another listed database. All databases in a profile share permissions. Split profiles if permissions differ. Use string values throughout the environment and omit unused options.
-- Only `ALLOW_SELECT` defaults to `"true"`. Keep `ALLOW_INSERT`, `ALLOW_UPDATE`, `ALLOW_DELETE` and `ALLOW_DDL` disabled unless explicitly requested for that profile. Check write prerequisites in the guide. Never change MySQL grants or schema as part of setup.
-- Keep TLS verification enabled. Only set `LOCAL_WITHOUT_TLS` to `"true"` for an explicitly requested direct connection to a numeric loopback address without TLS. For SSH or proxies, follow the guide and preserve host verification. Never silently fall back to a direct connection.
-- If I request Streamable HTTP, configure a separately running server and a client URL with bearer authentication. Keep database credentials on the server. Use the guide's HTTP settings and restrict exposed profiles.
+Private `mysql.yaml` example
+
+```yaml
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_reader
+    password: "YOUR_DEV_PASSWORD"
+  reports:
+    host: db.example.com
+    database: [orders, users]
+    user: report_reader
+    password: "YOUR_REPORTS_PASSWORD"
+    tls: true
+```
+
+- Generate only the requested profiles. Require `host`, `database`, `user` and `password` for each. Use one YAML document up to 1 MiB. Restrict file access and keep it out of version control. Passwords are literal strings. YAML does not expand environment variables.
+- Use `defaultDatabase` to select another allowed database. A `permissions` list replaces defaults. For example, `permissions: [select, update]` retains reads while allowing updates. An empty list hides the profile. Keep at least one profile enabled.
+- Put optional `tls`, `proxy`, `ssh` and `limits` settings under the relevant alias. Use the reference for nested fields.
+
+## Direct environment variables
+
+Omit `MCP_MYSQL_CONFIG_YAML` entirely. Generate the client entry with these example `env` settings adapted to my profiles. Use string values, lowercase `"true"` or `"false"` and comma-separated lists. Prefix each profile's fields with `MCP_MYSQL_<UPPERCASE_ALIAS>_`.
+
+```json
+{
+  "MCP_MYSQL_PROFILES": "reports",
+  "MCP_MYSQL_REPORTS_HOST": "db.example.com",
+  "MCP_MYSQL_REPORTS_DATABASE": "orders,users",
+  "MCP_MYSQL_REPORTS_USER": "report_reader",
+  "MCP_MYSQL_REPORTS_PASSWORD": "YOUR_REPORTS_PASSWORD",
+  "MCP_MYSQL_REPORTS_TLS_ENABLED": "true"
+}
+```
+
+- Prefer client-supported secret forwarding. For Codex, put literal settings under `[mcp_servers.mysql.env]`. When forwarding the password, omit its literal entry and add `env_vars = ["MCP_MYSQL_REPORTS_PASSWORD"]` under `[mcp_servers.mysql]`. Tell me which variables must be present when launching Codex.
+- Use `DEFAULT_DATABASE` for another allowed default. Only `ALLOW_SELECT` defaults to true. Set `ALLOW_INSERT`, `ALLOW_UPDATE`, `ALLOW_DELETE` or `ALLOW_DDL` individually when requested. Disabling all five hides the profile.
+
+## Streamable HTTP when requested
+
+Run the server separately on numeric loopback. Keep database credentials on the server. For YAML, add top-level `transport: http` and an `http` mapping with `token` and `profiles`. For direct environment configuration, set `MCP_MYSQL_TRANSPORT=http`, `MCP_MYSQL_HTTP_TOKEN` and `MCP_MYSQL_HTTP_PROFILES`. Restrict visibility to the requested aliases. Configure the client with the endpoint (default `http://127.0.0.1:8080/mcp`) and a private Bearer token reference. All token holders share access and can trigger YAML reload.
 
 ## Apply and verify
 
-If authorized, merge only the relevant entry into the client's configuration. Preserve other servers, unrelated keys and existing permissions. Resolve conflicts with me before replacing an existing server. Otherwise, return a ready-to-merge snippet and its exact destination. Validate the syntax and list any placeholders still required.
+Merge only the authorized entry. Ask before replacing a conflicting server. Otherwise provide ready-to-merge snippets and exact destinations. Check syntax and list outstanding placeholders before starting the server.
 
-Explain how to reload the client. If authorized and credentials are available, verify tool discovery and run `SELECT DATABASE() AS current_db` once per requested profile with SELECT enabled, using its own `mysql_{alias}_execute` tool. Never test with writes. Report the file changed, expected tools, database scope, permissions and actual verification results. Distinguish untested steps from failures and redact sensitive details.
+1. Start or reconnect the MCP server after initial setup. Restart the server for environment, YAML path, transport or HTTP setting changes. Profile edits in the same YAML file can be applied in the current agent session.
+2. Call `list_database_profiles` with `{}` to discover authorized profiles, permissions, `revision` and `reloadSupported`. Tool discovery and profile listing do not verify MySQL login.
+3. On an explicit refresh request in YAML mode, call `reload_database` with `{}`. Never pass a path or credentials. On success replace the cached list and revision with the returned `profiles` and `revision`, even if nothing changed. Use them directly without listing again. If reload fails, report the error and stop. The previous configuration remains active.
+4. Only when authorized, verify a SELECT-enabled target with `sql_execute`. Pass the exact `profile`, latest `revision` and `sql` set to `SELECT DATABASE() AS current_db`. For parameterized statements use `?` and a separate `params` array. Never verify with writes.
+5. On `CONFIGURATION_CHANGED`, list profiles again and confirm the target. On `PERMISSION_DENIED`, stop and report the missing permission without switching profiles. Report changed files, effective access and verification results. Clearly identify untested steps.

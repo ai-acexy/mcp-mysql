@@ -2,9 +2,30 @@
 
 <p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a></p>
 
-Connect your AI assistant to **multiple MySQL instances through one MCP server**. Give it read-only access to production, allow updates in development and reach private databases through a proxy and SSH.
+**Connect one MCP server to multiple MySQL instances.** Choose which databases and SQL operations your assistant can use in each environment.
 
 [View on npm](https://www.npmjs.com/package/@acexy/mysql-mcp) · [AI setup](#ask-your-ai-to-set-it-up) · [Manual setup](#quick-start) · [Configuration guide](asserts/configuration.md)
+
+## Highlights
+
+- **Reload without restarting your agent** — Edit the [YAML file](asserts/configuration.md#yaml) and call `reload_database` to add or remove connections, switch databases or change permissions in the same session.
+- **Multiple instances, one MCP server** — Manage 1–32 profiles in one configuration, each with its own account, connection pool and permissions.
+- **Database scope per profile** — Allow joins across selected databases and reject references outside the profile’s scope.
+- **Read-only by default** — Control SELECT, INSERT, UPDATE, DELETE and DDL independently for each profile.
+- **Complex SQL, preserved as written** — Use joins, subqueries, CTEs and unions. The server executes approved SQL without splitting statements or appending `LIMIT`.
+- **Injection protection for bound values** — Pass values separately with `?` and `params` to preserve quotes, semicolons, backslashes, Unicode and emoji without manual SQL escaping.
+- **Proxies and SSH tunnels** — Use SOCKS5, HTTP CONNECT, HTTPS CONNECT or SSH, or [reach an SSH jump host through a proxy](asserts/configuration.md#proxy-and-ssh).
+- **Two transports** — Run over stdio by default or expose selected profiles over local Streamable HTTP with bearer authentication.
+
+### Example profiles
+
+These three profiles can run together on one server.
+
+| Environment | Profile | Databases | Example permissions |
+| --- | --- | --- | --- |
+| Development | `dev` | `shop_dev` | SELECT, INSERT, UPDATE |
+| Production | `prod` | `shop` | Read-only |
+| Reporting | `reports` | `orders,users` | Read-only with cross-database joins |
 
 ## Ask your AI to set it up
 
@@ -12,27 +33,11 @@ Copy this request into your assistant. It will generate configuration for your c
 
 ```text
 Read https://raw.githubusercontent.com/ai-acexy/mcp-mysql/main/asserts/agent-setup.md
-Configure MySQL MCP for the AI client I am using. Prefer project settings and preserve existing servers.
-Start with read-only access. Ask for missing connection details, then list the tools and databases each can access.
+Configure MySQL MCP for my current client. Prefer project settings and preserve existing servers.
+Start with read-only access. Ask for missing connection details, then list authorized profiles and databases.
 ```
 
 If your assistant cannot open links, paste the [full setup prompt](asserts/agent-setup.md) into the conversation.
-
-## One server, multiple connections
-
-Configure **1–32 profiles** per server. Here are three examples that can run together.
-
-| Profile | Tool available to the AI | Databases | Example permissions |
-| --- | --- | --- | --- |
-| Development | `mysql_dev_execute` | `shop_dev` | SELECT, INSERT, UPDATE |
-| Production | `mysql_prod_execute` | `shop` | Read-only |
-| Reporting | `mysql_reports_execute` | `orders,users` | Read-only with cross-database joins |
-
-- **Database isolation** — The server checks database references in joins, subqueries, CTEs and unions, even when the MySQL account has broader grants.
-- **Read-only by default** — Set SELECT, INSERT, UPDATE, DELETE and DDL permissions independently for each profile.
-- **Proxy and SSH chaining** — Use SOCKS5, HTTP CONNECT or HTTPS CONNECT directly or to reach an SSH jump host. Failed routes never fall back to a direct connection.
-- **Two transports** — Run over stdio or expose selected tools on a local Streamable HTTP endpoint with bearer authentication.
-- **Per-connection limits** — Each pool defaults to 4 connections, a 15-second query timeout and up to 500 rows per result.
 
 ## Requirements
 
@@ -41,11 +46,41 @@ Configure **1–32 profiles** per server. Here are three examples that can run t
 
 ## Quick start
 
-Install Node.js 20 or later and keep npm optional dependencies enabled. Choose the configuration for your client below. It starts the server with `npx -y @acexy/mysql-mcp`.
+Both configuration methods support multiple profiles and per-profile permissions. Choose **YAML** to refresh profiles during a session. Choose **environment variables** to manage settings in your client and restart the MCP server after changes.
 
-Both examples connect to `shop_dev` at `127.0.0.1:3306`. Replace the database and account. For remote connections, remove `MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS` to keep TLS verification enabled.
+Use Node.js 20 or later with npm optional dependencies enabled. Run `npx -y @acexy/mysql-mcp --version` to check the installation. npm selects the native binary for your platform.
 
-### Codex
+MySQL TLS defaults to off on every route. For remote connections, set `tls: true` or `MCP_MYSQL_DEV_TLS_ENABLED = "true"`. The last hop may be unencrypted even with SSH or an HTTPS proxy.
+
+### YAML configuration file
+
+Set the absolute path to the private YAML file in Codex's `config.toml`.
+
+```toml
+[mcp_servers.mysql]
+command = "npx"
+args = ["-y", "@acexy/mysql-mcp"]
+
+[mcp_servers.mysql.env]
+MCP_MYSQL_CONFIG_YAML = "/absolute/path/mysql.yaml"
+```
+
+```yaml
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_reader
+    password: "YOUR_DEV_PASSWORD"
+```
+
+Set only this one MCP configuration variable. The server ignores other MCP settings. An empty path or invalid file stops startup without fallback. Call `list_database_profiles` to discover available profiles and the revision. After editing the file, explicitly request `reload_database`. Use the returned list and revision immediately without restarting the client.
+
+### Environment variables
+
+Omit `MCP_MYSQL_CONFIG_YAML` and choose one client example below. Replace the database and account, and supply the password privately.
+
+#### Codex
 
 Add this to `config.toml`. This example stores the test password directly in a private local file. For a shared configuration, remove the password line and set `env_vars = ["MCP_MYSQL_DEV_PASSWORD"]` under `[mcp_servers.mysql]` to forward the value from the parent process.
 
@@ -60,10 +95,9 @@ MCP_MYSQL_DEV_HOST = "127.0.0.1"
 MCP_MYSQL_DEV_DATABASE = "shop_dev"
 MCP_MYSQL_DEV_USER = "shop_reader"
 MCP_MYSQL_DEV_PASSWORD = "YOUR_DEV_PASSWORD"
-MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS = "true"
 ```
 
-### Claude Desktop and other JSON clients
+#### Claude Desktop and other JSON clients
 
 Merge this entry into `mcpServers`. Supply the password privately and keep real credentials out of version control.
 
@@ -78,8 +112,7 @@ Merge this entry into `mcpServers`. Supply the password privately and keep real 
         "MCP_MYSQL_DEV_HOST": "127.0.0.1",
         "MCP_MYSQL_DEV_DATABASE": "shop_dev",
         "MCP_MYSQL_DEV_USER": "shop_reader",
-        "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD",
-        "MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS": "true"
+        "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD"
       }
     }
   }
@@ -88,15 +121,15 @@ Merge this entry into `mcpServers`. Supply the password privately and keep real 
 
 ### Verify the connection
 
-Restart the client and ask your assistant to try the new tool.
+Start the MCP server, confirm the client discovers the [expected tools](#mcp-tools), then ask your assistant to run a read-only query.
 
-> Use `mysql_dev_execute` to check the current database and list its tables.
+> Use the dev profile to check the current database and list its tables.
 
 You should see `shop_dev` and its tables.
 
 ### Add more connections
 
-Set `MCP_MYSQL_PROFILES` to a comma-separated list such as `dev,test,prod,reports`. Supply connection settings for each alias using its own prefix, such as `MCP_MYSQL_TEST_`. See the [multi-profile example](asserts/configuration.md#multiple-connections-and-databases). All profiles start read-only. Review the [write requirements](asserts/configuration.md#sql-permissions) before enabling changes.
+For YAML, add profiles under `databases` and call `reload_database`. For environment variables, set `MCP_MYSQL_PROFILES` to a comma-separated list such as `dev,test,prod,reports`. Supply connection settings for each alias using its own prefix, such as `MCP_MYSQL_TEST_`. See the [multi-profile example](asserts/configuration.md#multiple-connections-and-databases). All profiles start read-only. Review the [write requirements](asserts/configuration.md#sql-permissions) before enabling changes.
 
 ## Documentation
 
@@ -106,23 +139,25 @@ Set `MCP_MYSQL_PROFILES` to a comma-separated list such as `dev,test,prod,report
 - [Write permissions and DDL requirements](asserts/configuration.md#sql-permissions)
 - [Proxy and SSH tunnel setup](asserts/configuration.md#proxy-and-ssh)
 - [Streamable HTTP and authentication](asserts/configuration.md#streamable-http)
-- [Environment variables and defaults](asserts/configuration.md#environment-variables)
+- [Environment variables, YAML fields and defaults](asserts/configuration.md#environment-variables)
 - [SQL and results](asserts/configuration.md#sql-and-results)
-- [JSON compatibility mode](asserts/configuration.md#json-compatibility-mode)
+- [YAML configuration and reload](asserts/configuration.md#yaml)
 - [Troubleshooting](asserts/configuration.md#troubleshooting)
 
 ## MCP tools
 
-Each `mysql_{profile}_execute` tool accepts one SQL statement and optional positional string parameters. The tool name selects the connection.
+Call `list_database_profiles` to discover permissions and pass a profile to `sql_execute`. [YAML mode](asserts/configuration.md#yaml) also provides `reload_database`. A successful reload returns the complete authorized `profiles` list and `revision` for immediate use.
 
 ```json
 {
+  "profile": "dev",
+  "revision": 1,
   "sql": "SELECT DATABASE() AS current_db, ? AS message",
   "params": ["hello"]
 }
 ```
 
-The server binds values to `?` placeholders. See [supported SQL and results](asserts/configuration.md#sql-and-results) for examples. The [legacy JSON configuration](asserts/configuration.md#json-compatibility-mode) retains `mysql_profiles` and `mysql_query`.
+Use the actual `revision` from the latest response in place of `1`. It is optional and guards against stale requests. Values bind to positional `?` placeholders. Listing and reloading do not test connectivity.
 
 ## License
 

@@ -18,7 +18,7 @@ type Plan struct {
 	Tables     []Object
 }
 
-var denied = errors.New("operation or object outside authorized scope")
+var denied = errors.New("PERMISSION_DENIED: statement or object is outside the permitted scope. Check list_database_profiles for allowed databases and operations.")
 var unsupported = errors.New("unsupported SQL syntax or session mode")
 
 func Check(sql, modes string) error {
@@ -44,9 +44,9 @@ func Authorize(sql, modes string, p config.Profile) (Plan, error) {
 	a := p.Allow
 	switch n := stmts[0].(type) {
 	case *ast.SelectStmt, *ast.SetOprStmt:
-		v.require(a.Select)
+		v.require(v.permitted(a.Select, "SELECT"))
 	case *ast.ExplainStmt:
-		v.require(a.Select && !n.Analyze && !n.Explore)
+		v.require(v.permitted(a.Select, "SELECT") && !n.Analyze && !n.Explore)
 		switch sub := n.Stmt.(type) {
 		case *ast.SelectStmt, *ast.SetOprStmt:
 		case *ast.ShowStmt:
@@ -58,16 +58,20 @@ func Authorize(sql, modes string, p config.Profile) (Plan, error) {
 		v.show(n)
 	case *ast.InsertStmt:
 		v.plan.Write = true
-		v.require(a.Insert && (!n.IsReplace || a.Delete) && (len(n.OnDuplicate) == 0 || a.Update) && (n.Select == nil || a.Select) && len(n.Returning) == 0)
+		v.require(v.permitted(a.Insert, "INSERT") &&
+			(!n.IsReplace || v.permitted(a.Delete, "DELETE")) &&
+			(len(n.OnDuplicate) == 0 || v.permitted(a.Update, "UPDATE")) &&
+			(n.Select == nil || v.permitted(a.Select, "SELECT")) &&
+			len(n.Returning) == 0)
 	case *ast.UpdateStmt:
 		v.plan.Write = true
-		v.require(a.Update && (!n.MultipleTable || a.Select) && len(n.Returning) == 0)
+		v.require(v.permitted(a.Update, "UPDATE") && (!n.MultipleTable || v.permitted(a.Select, "SELECT")) && len(n.Returning) == 0)
 	case *ast.DeleteStmt:
 		v.plan.Write = true
-		v.require(a.Delete && (!n.IsMultiTable || a.Select) && len(n.Returning) == 0)
+		v.require(v.permitted(a.Delete, "DELETE") && (!n.IsMultiTable || v.permitted(a.Select, "SELECT")) && len(n.Returning) == 0)
 	case *ast.CreateTableStmt:
 		v.plan.DDL = true
-		v.require(a.DDL && n.TemporaryKeyword == ast.TemporaryNone && n.ReferTable == nil && n.Select == nil && n.Partition == nil)
+		v.require(v.permitted(a.DDL, "DDL") && n.TemporaryKeyword == ast.TemporaryNone && n.ReferTable == nil && n.Select == nil && n.Partition == nil)
 		v.creating = n.Table
 		for _, opt := range n.Options {
 			switch opt.Tp {
@@ -80,21 +84,21 @@ func Authorize(sql, modes string, p config.Profile) (Plan, error) {
 		}
 	case *ast.DropTableStmt:
 		v.plan.DDL = true
-		v.require(a.DDL && a.Delete && !n.IsView && n.TemporaryKeyword == ast.TemporaryNone)
+		v.require(v.permitted(a.DDL, "DDL") && v.permitted(a.Delete, "DELETE") && !n.IsView && n.TemporaryKeyword == ast.TemporaryNone)
 	case *ast.TruncateTableStmt:
 		v.plan.DDL = true
-		v.require(a.DDL && a.Delete)
+		v.require(v.permitted(a.DDL, "DDL") && v.permitted(a.Delete, "DELETE"))
 	case *ast.CreateIndexStmt, *ast.DropIndexStmt:
 		v.plan.DDL = true
-		v.require(a.DDL)
+		v.require(v.permitted(a.DDL, "DDL"))
 	case *ast.AlterTableStmt:
 		v.plan.DDL = true
-		v.require(a.DDL && len(n.Specs) > 0)
+		v.require(v.permitted(a.DDL, "DDL") && len(n.Specs) > 0)
 		for _, spec := range n.Specs {
 			switch spec.Tp {
 			case ast.AlterTableAddColumns, ast.AlterTableDropIndex:
 			case ast.AlterTableDropColumn:
-				v.require(a.Delete)
+				v.require(v.permitted(a.Delete, "DELETE"))
 			default:
 				return Plan{}, unsupported
 			}
@@ -103,6 +107,9 @@ func Authorize(sql, modes string, p config.Profile) (Plan, error) {
 		return Plan{}, unsupported
 	}
 	if _, ok := stmts[0].Accept(v); !ok || v.invalid {
+		if v.missing != "" {
+			return Plan{}, errors.New("PERMISSION_DENIED: this statement requires " + v.missing + " permission on the selected profile. Call list_database_profiles to review permissions.")
+		}
 		return Plan{}, denied
 	}
 	if v.plan.Write && len(v.plan.Tables) == 0 {
@@ -115,10 +122,18 @@ type visitor struct {
 	profile  config.Profile
 	plan     Plan
 	invalid  bool
+	missing  string
 	db       string
 	creating *ast.TableName
 	ctes     []string
 	scopes   []int
+}
+
+func (v *visitor) permitted(allowed bool, operation string) bool {
+	if !allowed && v.missing == "" {
+		v.missing = operation
+	}
+	return allowed
 }
 
 func (v *visitor) require(ok bool) {
@@ -128,7 +143,7 @@ func (v *visitor) require(ok bool) {
 }
 func (v *visitor) schema(db string) { v.require(db == "" || slices.Contains(v.profile.Databases, db)) }
 func (v *visitor) show(n *ast.ShowStmt) {
-	v.require(v.profile.Allow.Select && n.Where == nil)
+	v.require(v.permitted(v.profile.Allow.Select, "SELECT") && n.Where == nil)
 	switch n.Tp {
 	case ast.ShowTables, ast.ShowTableStatus, ast.ShowColumns, ast.ShowIndex:
 	default:
@@ -176,10 +191,10 @@ func safeFunction(name string) bool {
 func (v *visitor) Enter(node ast.Node) (ast.Node, bool) {
 	switch n := node.(type) {
 	case *ast.SelectStmt:
-		v.require(v.profile.Allow.Select && n.LockInfo == nil && n.SelectIntoOpt == nil && len(n.TableHints) == 0)
+		v.require(v.permitted(v.profile.Allow.Select, "SELECT") && n.LockInfo == nil && n.SelectIntoOpt == nil && len(n.TableHints) == 0)
 		v.scopes = append(v.scopes, len(v.ctes))
 	case *ast.SetOprStmt:
-		v.require(v.profile.Allow.Select)
+		v.require(v.permitted(v.profile.Allow.Select, "SELECT"))
 		v.scopes = append(v.scopes, len(v.ctes))
 	case *ast.CommonTableExpression:
 		if n.IsRecursive {
@@ -203,7 +218,7 @@ func (v *visitor) Enter(node ast.Node) (ast.Node, bool) {
 		v.require(n.Refer == nil)
 	case *ast.Join:
 		if v.plan.Write && n.Right != nil {
-			v.require(v.profile.Allow.Select)
+			v.require(v.permitted(v.profile.Allow.Select, "SELECT"))
 		}
 	}
 	return node, v.invalid

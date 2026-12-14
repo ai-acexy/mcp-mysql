@@ -2,6 +2,7 @@ package query
 
 import (
 	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"strings"
 	"testing"
 )
 
@@ -80,6 +81,16 @@ func TestModesAndSpecialCharacters(t *testing.T) {
 	} {
 		if _, err := Authorize(tc.sql, tc.mode, p); err != nil {
 			t.Errorf("%s: %v", tc.sql, err)
+		}
+	}
+}
+
+func TestPermissionError(t *testing.T) {
+	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true, Insert: true}}
+	for sql, need := range map[string]string{"UPDATE t SET id=1": "UPDATE", "REPLACE INTO t VALUES (1)": "DELETE", "CREATE TABLE t (id INT)": "DDL", "SELECT * FROM secret.t": "permitted scope"} {
+		_, err := Authorize(sql, "", p)
+		if err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") || !strings.Contains(err.Error(), need) || strings.Contains(err.Error(), "secret") {
+			t.Error(err)
 		}
 	}
 }

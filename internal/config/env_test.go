@@ -7,7 +7,7 @@ import (
 
 func TestEnvironment(t *testing.T) {
 	base := []string{"MCP_MYSQL_PROFILES=prod", "MCP_MYSQL_PROD_DATABASE=orders, users", "MCP_MYSQL_PROD_HOST=db.example", "MCP_MYSQL_PROD_USER=reader", "MCP_MYSQL_PROD_PASSWORD=placeholder"}
-	cfg, err := read("", base)
+	cfg, err := read(base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -15,18 +15,18 @@ func TestEnvironment(t *testing.T) {
 	if p.Database != "orders" || len(p.Databases) != 2 || !p.Allow.Select || len(p.Allow.Names()) != 1 || cfg.HTTP != nil {
 		t.Fatal("defaults")
 	}
-	cfg, err = read("", append(base, "MCP_MYSQL_PROD_DEFAULT_DATABASE=users", "MCP_MYSQL_PROD_ALLOW_INSERT=true", "MCP_MYSQL_TRANSPORT=http", "MCP_MYSQL_HTTP_TOKEN=placeholder", "MCP_MYSQL_HTTP_PROFILES=prod"))
+	cfg, err = read(append(base, "MCP_MYSQL_PROD_DEFAULT_DATABASE=users", "MCP_MYSQL_PROD_ALLOW_INSERT=true", "MCP_MYSQL_TRANSPORT=http", "MCP_MYSQL_HTTP_TOKEN=placeholder", "MCP_MYSQL_HTTP_PROFILES=prod"))
 	if err != nil || cfg.HTTP == nil || cfg.Profiles["prod"].Database != "users" || !cfg.Profiles["prod"].Allow.Insert {
 		t.Fatal("HTTP profile", err)
 	}
-	for _, kv := range []string{"PROD_DEFAULT_DATABASE=outside", "PROD_ALLOW_SELECT=false", "PROD_ALLOW_UPDATE=1", "PROD_ALLOW_UPDTE=true", "PROD_ALLOW_DDL=", "PROD_PROXY_HOST=localhost", "TRANSPORT=http", "HTTP_TOKEN=placeholder", "PROD_DATABASE=mysql", "PROD_DATABASE=orders,,users", "PROD_DATABASE=*", "PROD_DATABASE=orders,orders", "PROFILES=prod,prod"} {
-		if _, err := read("", append(base, "MCP_MYSQL_"+kv)); err == nil || strings.Contains(err.Error(), "placeholder") {
+	for _, kv := range []string{"CONFIG=/ignored.json", "PROD_DEFAULT_DATABASE=outside", "PROD_ALLOW_SELECT=false", "PROD_ALLOW_UPDATE=1", "PROD_ALLOW_UPDTE=true", "PROD_ALLOW_DDL=", "PROD_PROXY_HOST=localhost", "TRANSPORT=http", "HTTP_TOKEN=placeholder", "PROD_DATABASE=mysql", "PROD_DATABASE=orders,,users", "PROD_DATABASE=*", "PROD_DATABASE=orders,orders", "PROFILES=prod,prod"} {
+		if _, err := read(append(base, "MCP_MYSQL_"+kv)); err == nil || strings.Contains(err.Error(), "placeholder") {
 			t.Error(kv, err)
 		}
 	}
 }
 func TestAliasCollision(t *testing.T) {
-	_, err := read("", []string{"MCP_MYSQL_PROFILES=dev,dev_ssh", "MCP_MYSQL_DEV_DATABASE=dev", "MCP_MYSQL_DEV_SSH_DATABASE=dev"})
+	_, err := read([]string{"MCP_MYSQL_PROFILES=dev,dev_ssh", "MCP_MYSQL_DEV_DATABASE=dev", "MCP_MYSQL_DEV_SSH_DATABASE=dev"})
 	if err == nil || !strings.Contains(err.Error(), "conflicting") {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestAliasCollision(t *testing.T) {
 
 func TestUserDoesNotDeterminePermissions(t *testing.T) {
 	for _, user := range []string{"root", "ROOT", "reader"} {
-		cfg, err := read("", []string{
+		cfg, err := read([]string{
 			"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_DATABASE=orders",
 			"MCP_MYSQL_DEV_HOST=db.example", "MCP_MYSQL_DEV_USER=" + user,
 			"MCP_MYSQL_DEV_PASSWORD=placeholder", "MCP_MYSQL_DEV_ALLOW_SELECT=false",
@@ -46,6 +46,39 @@ func TestUserDoesNotDeterminePermissions(t *testing.T) {
 		p := cfg.Profiles["dev"]
 		if p.User != user || p.Allow != (Permissions{Insert: true}) {
 			t.Errorf("unexpected policy for %s", user)
+		}
+	}
+}
+
+func TestTLSConfig(t *testing.T) {
+	base := []string{"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.example", "MCP_MYSQL_DEV_DATABASE=orders", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
+	proxy := []string{"PROXY_TYPE=socks5", "PROXY_HOST=proxy.example", "PROXY_PORT=1080"}
+	ssh := []string{"SSH_HOST=ssh.example", "SSH_USER=test", "SSH_KNOWN_HOSTS=/example", "SSH_AGENT=true"}
+	for _, route := range [][]string{nil, proxy, ssh, append(proxy, ssh...)} {
+		for _, tc := range []struct {
+			settings         string
+			enabled, invalid bool
+		}{
+			{"", false, false}, {"TLS_ENABLED=false", false, false}, {"TLS_ENABLED=true", true, false},
+			{"TLS_CA_FILE=/example", true, false}, {"TLS_SERVER_NAME=db.example", true, false},
+			{"TLS_ENABLED=false TLS_CA_FILE=/example", false, true},
+			{"TLS_ENABLED=false TLS_SERVER_NAME=db.example", false, true},
+			{"TLS_ENABLED=1", false, true},
+		} {
+			env := base
+			for _, kv := range append(strings.Fields(tc.settings), route...) {
+				env = append(env, "MCP_MYSQL_DEV_"+kv)
+			}
+			cfg, err := read(env)
+			if (err != nil) != tc.invalid || err == nil && cfg.Profiles["dev"].TLSEnabled != tc.enabled {
+				t.Errorf("%v %s: %v", route, tc.settings, err)
+			}
+		}
+	}
+	base[1] = "MCP_MYSQL_DEV_HOST=127.0.0.1"
+	for _, key := range []string{"MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS=false", "MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS=true", "MCP_MYSQL_LOG_LEVEL=info"} {
+		if _, err := read(append(base, key)); err == nil || !strings.Contains(err.Error(), "unexpected variable") {
+			t.Errorf("expected unknown setting rejection for %s: %v", key, err)
 		}
 	}
 }

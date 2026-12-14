@@ -78,7 +78,7 @@ func TestLocalMySQL(t *testing.T) {
 	cleanup("DROP USER " + account)
 	setup("grant reader", "GRANT SELECT ON "+a+".* TO "+account)
 	t.Setenv("MYSQL_TEST_READER_SECRET", secret)
-	p := config.Profile{Address: cfg.Addr, User: user, PasswordEnv: "MYSQL_TEST_PASSWORD", LocalWithoutTLS: true, Database: a, Databases: []string{a}, Allow: config.Permissions{Select: true}, MaxOpen: 2, MaxRows: 500, MaxBytes: 524288, ConnectTimeout: 4 * time.Second, QueryTimeout: 6 * time.Second}
+	p := config.Profile{Address: cfg.Addr, User: user, PasswordEnv: "MYSQL_TEST_PASSWORD", Database: a, Databases: []string{a}, Allow: config.Permissions{Select: true}, MaxOpen: 2, MaxRows: 500, MaxBytes: 524288, ConnectTimeout: 4 * time.Second, QueryTimeout: 6 * time.Second}
 	both := p
 	both.Databases = []string{a, b}
 	both.Database = b
@@ -100,7 +100,7 @@ func TestLocalMySQL(t *testing.T) {
 		t.Fatal("wide-account control failed")
 	}
 	t.Log("direct access to second database confirmed")
-	server := newServer(config.Config{Environment: true, Profiles: profiles}, pools, []string{"single", "both", "reader"})
+	server := newServer(&databaseRuntime{spec: config.Config{Profiles: profiles}, dbs: pools, revision: 1})
 	st, ct := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(ctx, st, nil)
 	if err != nil {
@@ -115,11 +115,11 @@ func TestLocalMySQL(t *testing.T) {
 	defer cs.Close()
 	call := func(name, sql string, deny bool, params ...string) string {
 		t.Helper()
-		args := map[string]any{"sql": sql}
+		args := map[string]any{"profile": name, "sql": sql}
 		if len(params) > 0 {
 			args["params"] = params
 		}
-		out, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "mysql_" + name + "_execute", Arguments: args})
+		out, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "sql_execute", Arguments: args})
 		if err != nil || len(out.Content) == 0 {
 			t.Fatal("MCP call failed", name)
 		}

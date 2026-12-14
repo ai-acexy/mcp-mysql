@@ -32,7 +32,7 @@ func (p Permissions) Names() []string {
 
 type HTTP struct {
 	Address, Path, Token string
-	Origins              []string
+	Origins, Profiles    []string
 }
 
 const prefix = "MCP_MYSQL_"
@@ -129,20 +129,19 @@ func (r *reader) profile(name string) Profile {
 		return Profile{}
 	}
 	p := Profile{
-		Databases:       dbs,
-		Database:        r.get("DEFAULT_DATABASE", dbs[0]),
-		Description:     r.get("DESCRIPTION", name),
-		Address:         net.JoinHostPort(r.get("HOST", ""), r.get("PORT", "3306")),
-		User:            r.get("USER", ""),
-		PasswordEnv:     r.secret("PASSWORD"),
-		CAFile:          r.path("TLS_CA_FILE"),
-		TLSServerName:   r.get("TLS_SERVER_NAME", ""),
-		LocalWithoutTLS: r.flag("LOCAL_WITHOUT_TLS", false),
-		MaxRows:         r.number("MAX_ROWS", 500),
-		MaxBytes:        r.number("MAX_RESULT_BYTES", 524288),
-		MaxOpen:         r.number("MAX_OPEN_CONNS", 4),
-		ConnectTimeout:  r.duration("CONNECT_TIMEOUT", "8s"),
-		QueryTimeout:    r.duration("QUERY_TIMEOUT", "15s"),
+		Databases:      dbs,
+		Database:       r.get("DEFAULT_DATABASE", dbs[0]),
+		Description:    r.get("DESCRIPTION", name),
+		Address:        net.JoinHostPort(r.get("HOST", ""), r.get("PORT", "3306")),
+		User:           r.get("USER", ""),
+		PasswordEnv:    r.secret("PASSWORD"),
+		CAFile:         r.path("TLS_CA_FILE"),
+		TLSServerName:  r.get("TLS_SERVER_NAME", ""),
+		MaxRows:        r.number("MAX_ROWS", 500),
+		MaxBytes:       r.number("MAX_RESULT_BYTES", 524288),
+		MaxOpen:        r.number("MAX_OPEN_CONNS", 4),
+		ConnectTimeout: r.duration("CONNECT_TIMEOUT", "8s"),
+		QueryTimeout:   r.duration("QUERY_TIMEOUT", "15s"),
 		Allow: Permissions{
 			Select: r.flag("ALLOW_SELECT", true),
 			Insert: r.flag("ALLOW_INSERT", false),
@@ -151,11 +150,9 @@ func (r *reader) profile(name string) Profile {
 			DDL:    r.flag("ALLOW_DDL", false),
 		},
 	}
+	p.TLSEnabled = r.flag("TLS_ENABLED", p.CAFile != "" || p.TLSServerName != "")
 	if !slices.Contains(dbs, p.Database) {
 		r.invalid("DEFAULT_DATABASE")
-	}
-	if p.LocalWithoutTLS && (p.CAFile != "" || p.TLSServerName != "") {
-		r.invalid("LOCAL_WITHOUT_TLS")
 	}
 	pr := Proxy{Type: r.get("PROXY_TYPE", ""), User: r.get("PROXY_USER", ""), PasswordEnv: r.secret("PROXY_PASSWORD")}
 	h, port := r.get("PROXY_HOST", ""), r.get("PROXY_PORT", "")
@@ -175,73 +172,44 @@ func (r *reader) profile(name string) Profile {
 	return p
 }
 
-func Read(path string) (Config, error) {
-	return read(path, os.Environ())
+func Read() (Config, error) {
+	return read(os.Environ())
 }
-func read(path string, env []string) (Config, error) {
-	r := reader{base: prefix, values: map[string]string{}, used: map[string]bool{}}
+
+func read(env []string) (Config, error) {
+	values := map[string]string{}
 	for _, pair := range env {
 		k, v, _ := strings.Cut(pair, "=")
+		if k == prefix+"CONFIG_YAML" {
+			return LoadYAML(v)
+		}
 		if strings.HasPrefix(k, prefix) {
-			r.values[k] = v
+			values[k] = v
 		}
 	}
-	if file := r.path("CONFIG"); file != "" {
-		if path != "" {
-			return Config{}, errors.New("choose one config path")
-		}
-		path = file
+	return parseSettings(values)
+}
+
+func parseSettings(values map[string]string) (Config, error) {
+	r := reader{base: prefix, values: values, used: map[string]bool{}}
+	transport := r.get("TRANSPORT", "stdio")
+	names, err := list(r.get("PROFILES", ""))
+	if err != nil || len(names) > 32 {
+		return Config{}, errors.New("set MCP_MYSQL_PROFILES to 1–32 aliases")
 	}
-	transport, level := r.get("TRANSPORT", "stdio"), r.get("LOG_LEVEL", "info")
-	if !slices.Contains([]string{"error", "warn", "info", "debug"}, level) {
-		r.invalid("LOG_LEVEL")
+	cfg := Config{Profiles: map[string]Profile{}}
+	for _, name := range names {
+		if name == "http" || !alias.MatchString(name) {
+			return Config{}, errors.New("invalid profile alias")
+		}
+		cfg.Profiles[name] = r.profile(name)
 	}
-	var cfg Config
-	var err error
-	if path != "" {
-		cfg, err = Load(path)
-		if err != nil {
-			return Config{}, err
-		}
-		if _, ok := r.values[prefix+"PROFILES"]; ok {
-			return Config{}, errors.New("mixed configuration sources")
-		}
-		for _, p := range cfg.Profiles {
-			secrets := []string{p.PasswordEnv}
-			if p.Proxy != nil {
-				secrets = append(secrets, p.Proxy.PasswordEnv)
-			}
-			if p.SSH != nil {
-				secrets = append(secrets, p.SSH.KeyPassphraseEnv)
-			}
-			for _, k := range secrets {
-				if slices.Contains([]string{"MCP_MYSQL_TRANSPORT", "MCP_MYSQL_CONFIG", "MCP_MYSQL_LOG_LEVEL", "MCP_MYSQL_PROFILES"}, k) || strings.HasPrefix(k, "MCP_MYSQL_HTTP_") {
-					return Config{}, errors.New("reserved credential variable")
-				}
-				r.used[k] = true
-			}
-		}
-	} else {
-		names, e := list(r.get("PROFILES", ""))
-		if e != nil || len(names) > 32 {
-			return Config{}, errors.New("set MCP_MYSQL_PROFILES to 1–32 aliases")
-		}
-		cfg = Config{Environment: true, Profiles: map[string]Profile{}}
-		for _, name := range names {
-			if name == "http" || !alias.MatchString(name) {
-				return Config{}, errors.New("invalid profile alias")
-			}
-			cfg.Profiles[name] = r.profile(name)
-		}
-		if r.err != nil {
-			return Config{}, r.err
-		}
-		cfg, err = validate(cfg, "")
-		if err != nil {
-			return Config{}, err
-		}
+	if r.err != nil {
+		return Config{}, r.err
 	}
-	cfg.LogLevel = level
+	if err := validate(cfg.Profiles); err != nil {
+		return Config{}, err
+	}
 	r.base = prefix
 	if transport == "http" {
 		host, port := r.get("HTTP_HOST", "127.0.0.1"), r.number("HTTP_PORT", 8080)
@@ -278,6 +246,7 @@ func read(path string, env []string) (Config, error) {
 				delete(cfg.Profiles, name)
 			}
 		}
+		h.Profiles = visible
 		cfg.HTTP = h
 	} else if transport != "stdio" {
 		r.invalid("TRANSPORT")

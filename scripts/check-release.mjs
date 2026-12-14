@@ -36,8 +36,27 @@ for (const target of [...targets, 'wrapper']) {
   const readme = extract('README.md');
   assert.match(readme, /npx -y @acexy\/mysql-mcp/);
   assert.doesNotMatch(readme, /go build|(?:href="|\]\()(?:README_zh|asserts\/|LICENSE)/);
-  const result = JSON.parse(execFileSync(...npmCommand('npm', ['publish', file, '--dry-run',
+  if (wrapper) {
+    const base = pkg.homepage.split('#')[0] + '/blob/main/';
+    for (const text of ['README_zh.md', 'asserts/configuration.md', 'asserts/agent-setup.md']) {
+      assert(readme.includes(base + text), 'missing documentation link: ' + text);
+    }
+    for (const text of ['MCP_MYSQL_CONFIG_YAML', 'list_database_profiles', 'sql_execute', 'reload_database']) {
+      assert(readme.includes(text), 'missing launcher instructions: ' + text);
+    }
+    assert.doesNotMatch(readme, /not yet published/);
+  } else {
+    assert(readme.startsWith('# ' + id + '\n'));
+    assert(readme.includes('`' + target + '`'));
+    assert(readme.includes('](https://www.npmjs.com/package/' + name + ')'));
+    assert.match(readme, /automatically as an optional dependency/);
+    assert.doesNotMatch(readme, /MCP_MYSQL_|## Highlights/);
+  }
+  const report = JSON.parse(execFileSync(...npmCommand('npm', ['publish', file, '--dry-run',
     '--ignore-scripts', '--json', '--access=public', '--registry=' + registry]), { encoding: 'utf8' }));
+  // npm 的预演结果可能按包名分组，也可能直接返回单包信息。
+  const result = report[id] ?? report;
+  assert.equal(result.id, id + '@' + version);
   const bin = wrapper ? 'bin.cjs' : target === 'win32-x64' ? 'bin/mysql-mcp.exe' : 'bin/mysql-mcp';
   assert.deepEqual(result.files.map(f => f.path).sort(), [bin, 'LICENSE', 'README.md', 'package.json'].sort());
   assert(result.files.find(f => f.path === bin).mode & 0o111);

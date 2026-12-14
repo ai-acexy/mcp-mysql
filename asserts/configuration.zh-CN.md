@@ -4,56 +4,132 @@
 
 [返回项目首页](../README_zh.md) · [快速开始](../README_zh.md#快速开始)
 
-第一次配置，建议先看[多连接示例](#多连接与跨库联查)。已有可用连接，可以直接查看[写入权限](#写入权限与结构变更)、[代理与 SSH](#代理与跳板机)、[HTTP](#本地服务与令牌认证)、[SQL](#查询语句与返回结果)、[常见问题](#常见问题)或[环境变量速查](#环境变量与默认值)。
+先选择 [YAML](#yaml) 或[环境变量](#多连接与跨库联查)，再查看[工具调用与热重载](#工具调用与热重载)。已有可用连接，可以直接查看[写入权限](#写入权限与结构变更)、[代理与 SSH](#代理与跳板机)、[HTTP](#本地服务与令牌认证)、[SQL](#查询语句与返回结果)、[常见问题](#常见问题)或[环境变量速查](#环境变量与默认值)。
+
+> **远程连接**　所有连接路径默认关闭 MySQL TLS。建议在 YAML 设置 `tls: true`，或按连接别名设置 `MCP_MYSQL_PROD_TLS_ENABLED=true`。证书校验失败时不会降级。
+
+## YAML
+
+使用 Node.js 20 或更高版本并启用 npm 可选依赖。运行 `npx -y @acexy/mysql-mcp --version` 验证安装。下面的 Codex 示例只需一个 MySQL MCP 配置变量。服务端忽略其他 MCP 配置变量。路径必须是绝对路径，文件限单个 YAML 文档、最大 1 MiB。文件无效则启动失败。限制文件读写权限，不要提交凭据。
+
+```toml
+[mcp_servers.mysql]
+command = "npx"
+args = ["-y", "@acexy/mysql-mcp"]
+
+[mcp_servers.mysql.env]
+MCP_MYSQL_CONFIG_YAML = "/absolute/path/mysql.yaml"
+```
+
+```yaml
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_reader
+    password: "YOUR_DEV_PASSWORD"
+  prod:
+    host: db.example.com
+    database: [orders, users]
+    user: report_reader
+    password: "YOUR_PROD_PASSWORD"
+    tls: true
+```
+
+最少指定 `host`、`database`、`user` 和 `password`。默认端口 3306、只读、MySQL TLS 关闭，默认库取首项。可设置 `description`、`port`、`defaultDatabase`。`permissions` 替换默认权限，可选 `select`、`insert`、`update`、`delete`、`ddl`。空列表隐藏该连接，至少保留一个可用连接。
+
+允许 1 至 32 个别名，格式为 `^[a-z][a-z0-9_]{0,47}$`。避开保留名 `http` 和可能与路由字段冲突的组合，例如 `dev` 与 `dev_ssh`。证书、密钥和主机校验文件使用绝对路径。密码直接写入私有文件，YAML 不展开环境变量。连接描述对客户端可见。
+
+完整参数见[环境变量与 YAML 字段对照](#环境变量与默认值)。启动时先检查 `MCP_MYSQL_CONFIG_YAML`。仅在未设置时读取环境直配，不自动查找文件。路径为空、文件不可读、存在重复键或未知字段都会报错，不回退到环境直配。
+
+使用 HTTP 时，在文件顶层与 `databases` 并列添加以下配置。
+
+```yaml
+transport: http
+http:
+  token: "YOUR_RANDOM_TOKEN"
+  profiles: [dev]
+```
+
+所有令牌持有者都能触发重载。变更传输方式或 HTTP 设置需重启 MCP 服务。新增连接不在 `http.profiles` 中时仍不可见。删除仍在该列表中的别名会导致重载失败。
+
+## 工具调用与热重载
+
+| 工具 | 参数 | 调用时机 |
+| --- | --- | --- |
+| `list_database_profiles` | `{}` | 初次选择环境或版本过期时，读取当前授权列表、版本和重载能力 |
+| `sql_execute` | 必填 `profile`、`sql`，可选 `params`、`revision` | 检查目标库和权限后执行一条语句。使用最近一次成功列举或重载返回的别名及版本 |
+| `reload_database` | `{}`，仅 YAML | 用户要求刷新时重新读取启动文件。不能传入文件名、凭据或权限 |
+
+例如，将 YAML 中的 `dev` 改为 `staging`，保留 `prod`，首次成功重载可返回以下内容。
+
+```json
+{
+  "revision": 2,
+  "reloadSupported": true,
+  "profiles": [
+    {"name": "prod", "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
+    {"name": "staging", "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
+  ],
+  "added": ["staging"],
+  "updated": [],
+  "removed": ["dev"],
+  "unchanged": ["prod"],
+  "connectionVerified": false,
+  "nextAction": "Replace cached profiles with this list. Use the returned profile name and revision for sql_execute. No additional list call is needed."
+}
+```
+
+直接用 `profiles` 替换旧列表，无需再次列举。`revision` 从进程启动时的 1 开始，每次成功重载都会递增，即使内容未变。省略版本号就不会检查配置是否过期。重载等待在途执行结束后切换，配置校验或建池失败保留旧配置。数据库连接按需建立，列举和重载成功都不能证明账号能登录。
 
 ## 多连接与跨库联查
 
 每个服务支持 **1–32 份连接配置**。每份配置有独立的主机、账号、网络路径和权限。单份配置内的授权库列表没有单独的数量上限。
 
-- `MCP_MYSQL_PROFILES` 决定创建哪些工具。例如 `dev,test,prod,reports` 对应开发、测试、生产和报表四个环境。
-- `MCP_MYSQL_PROD_DATABASE` 决定生产工具能访问同一实例上的哪些库。默认使用列表中的第一个库，也可以用 `MCP_MYSQL_PROD_DEFAULT_DATABASE` 指定列表中的其他库。
+- `MCP_MYSQL_PROFILES` 决定可用连接。例如 `dev,test,prod,reports` 对应开发、测试、生产和报表四个环境。
+- `MCP_MYSQL_PROD_DATABASE` 决定生产连接能访问同一实例上的哪些库。默认使用列表中的第一个库，也可以用 `MCP_MYSQL_PROD_DEFAULT_DATABASE` 指定列表中的其他库。
 
-下面是[快速开始](../README_zh.md#快速开始)中 JSON 客户端的完整 `env` 示例。按需保留别名，并删除未使用别名对应的整组变量。所有连接默认只读。
+环境直配时移除 `MCP_MYSQL_CONFIG_YAML`，使用下方 `env` 对象。按需保留别名，并删除未使用别名对应的整组变量。所有连接默认只读。
 
 ```json
 {
   "MCP_MYSQL_PROFILES": "dev,test,prod,reports",
   "MCP_MYSQL_DEV_HOST": "127.0.0.1",
-  "MCP_MYSQL_DEV_PORT": "3306",
   "MCP_MYSQL_DEV_DATABASE": "shop_dev",
   "MCP_MYSQL_DEV_USER": "shop_reader",
   "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD",
-  "MCP_MYSQL_DEV_LOCAL_WITHOUT_TLS": "true",
-  "MCP_MYSQL_DEV_DESCRIPTION": "本地开发库",
+  "MCP_MYSQL_DEV_DESCRIPTION": "Local development",
   "MCP_MYSQL_TEST_HOST": "test.example.com",
+  "MCP_MYSQL_TEST_TLS_ENABLED": "true",
   "MCP_MYSQL_TEST_DATABASE": "shop_test",
   "MCP_MYSQL_TEST_USER": "test_reader",
   "MCP_MYSQL_TEST_PASSWORD": "YOUR_TEST_PASSWORD",
   "MCP_MYSQL_PROD_HOST": "db.example.com",
+  "MCP_MYSQL_PROD_TLS_ENABLED": "true",
   "MCP_MYSQL_PROD_DATABASE": "orders,users,payment",
-  "MCP_MYSQL_PROD_DEFAULT_DATABASE": "orders",
   "MCP_MYSQL_PROD_USER": "report_reader",
   "MCP_MYSQL_PROD_PASSWORD": "YOUR_PROD_PASSWORD",
-  "MCP_MYSQL_PROD_DESCRIPTION": "只读订单报表",
+  "MCP_MYSQL_PROD_DESCRIPTION": "Read-only order reports",
   "MCP_MYSQL_REPORTS_HOST": "reports.example.com",
+  "MCP_MYSQL_REPORTS_TLS_ENABLED": "true",
   "MCP_MYSQL_REPORTS_DATABASE": "analytics,metrics",
   "MCP_MYSQL_REPORTS_USER": "analytics_reader",
   "MCP_MYSQL_REPORTS_PASSWORD": "YOUR_REPORTS_PASSWORD"
 }
 ```
 
-| 工具 | 默认库 | 授权库 |
+| 连接 | 默认库 | 授权库 |
 | --- | --- | --- |
-| `mysql_dev_execute` | `shop_dev` | `shop_dev` |
-| `mysql_test_execute` | `shop_test` | `shop_test` |
-| `mysql_prod_execute` | `orders` | `orders`, `users`, `payment` |
-| `mysql_reports_execute` | `analytics` | `analytics`, `metrics` |
+| `dev` | `shop_dev` | `shop_dev` |
+| `test` | `shop_test` | `shop_test` |
+| `prod` | `orders` | `orders`, `users`, `payment` |
+| `reports` | `analytics` | `analytics`, `metrics` |
 
-在生产工具中，`FROM purchases` 指向 `orders.purchases`，同一条 SQL 还可以关联 `users.customers`。即使开发工具能访问 `shop_dev`，生产工具也不能引用它。同一实例上的不同库如果需要不同权限，请拆成独立连接。
+在生产连接中，`FROM purchases` 指向 `orders.purchases`，同一条 SQL 还可以关联 `users.customers`。即使开发连接能访问 `shop_dev`，生产连接也不能引用它。同一实例上的不同库如果需要不同权限，请拆成独立连接。
 
 ### 对比不同环境的表结构
 
-假设开发库和生产库都有 `purchases` 表。让 AI 分别通过 `mysql_dev_execute` 和 `mysql_prod_execute` 执行下面的语句，就能对比各环境的索引。每次查询都使用对应工具的默认库。
+假设开发库和生产库都有 `purchases` 表。让 AI 分别通过 `dev` 和 `prod` 执行下面的语句，就能对比各环境的索引。每次查询都使用对应连接的默认库。
 
 ```sql
 SHOW INDEX FROM purchases;
@@ -61,10 +137,11 @@ SHOW INDEX FROM purchases;
 
 ### 在生产实例内跨库联查
 
-生产连接授权了 `orders`、`users` 和 `payment`。假设存在下方示例表，可将这段输入交给 `mysql_prod_execute`。一条 SQL 只能使用当前连接的授权范围。
+生产连接授权了 `orders`、`users` 和 `payment`。假设存在下方示例表，可将这段输入交给 `sql_execute`。一条 SQL 只能使用当前连接的授权范围。
 
 ```json
 {
+  "profile": "prod",
   "sql": "SELECT p.id, c.name FROM orders.purchases p JOIN users.customers c ON c.id = p.customer_id WHERE p.id = ?",
   "params": [
     "42"
@@ -74,7 +151,7 @@ SHOW INDEX FROM purchases;
 
 ## 写入权限与结构变更
 
-将以下配置加入 `env` 对象并重启。只有 `mysql_dev_execute` 会增加 UPDATE 权限，新增、删除和 DDL 仍然关闭。生产工具保持只读。同一连接下的所有库共享一组权限。
+将以下配置加入 `env` 对象并重启。只有 `dev` 会增加 UPDATE 权限，新增、删除和 DDL 仍然关闭。生产连接保持只读。同一连接下的所有库共享一组权限。
 
 ```json
 {
@@ -84,18 +161,13 @@ SHOW INDEX FROM purchases;
 
 开发库使用 `MCP_MYSQL_DEV_` 前缀，生产库将其中的 `DEV` 换成 `PROD`。
 
-| 后缀 | 默认值 | 说明 |
-| --- | --- | --- |
-| `ALLOW_SELECT` | `true` | 查询及支持的元数据语句。 |
-| `ALLOW_INSERT` | `false` | 插入数据。 |
-| `ALLOW_UPDATE` | `false` | 修改数据。 |
-| `ALLOW_DELETE` | `false` | 删除数据。 |
-| `ALLOW_DDL` | `false` | 部分表和索引结构变更。 |
+YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量与 YAML 字段对照](#环境变量与默认值)。
 
-五项都关闭时，该工具不注册。至少需要保留一个可用工具。组合语句需要同时满足相关权限。
+五项都关闭时，该连接不显示。至少需要保留一个可用连接。组合语句需要同时满足相关权限。
 
 | SQL | 所需权限（省略 `ALLOW_` 前缀） |
 | --- | --- |
+| `UPDATE` / `DELETE` （多表） | 对应的修改或删除权限加 SELECT |
 | `INSERT … SELECT` | INSERT + SELECT |
 | `INSERT … ON DUPLICATE KEY UPDATE` | INSERT + UPDATE |
 | `REPLACE` | INSERT + DELETE |
@@ -132,7 +204,6 @@ SHOW INDEX FROM purchases;
 ```json
 {
   "MCP_MYSQL_PROD_SSH_HOST": "jump.example.com",
-  "MCP_MYSQL_PROD_SSH_PORT": "22",
   "MCP_MYSQL_PROD_SSH_USER": "tunnel",
   "MCP_MYSQL_PROD_SSH_KNOWN_HOSTS": "/absolute/path/to/known_hosts",
   "MCP_MYSQL_PROD_SSH_AGENT": "true"
@@ -144,11 +215,11 @@ SHOW INDEX FROM purchases;
 - **SSH Agent** — 设置 `SSH_AGENT=true`，确保 MCP 进程可以访问 `SSH_AUTH_SOCK`。
 - **私钥文件** — 省略 `SSH_AGENT`，配置 `SSH_KEY_FILE`。加密私钥还需设置 `SSH_KEY_PASSPHRASE`。
 
-同时配置两组时，代理连接跳板机，再由跳板机建立到 MySQL 的转发通道。无需手动开启本地转发端口。任何一跳失败都会终止连接。使用代理或 SSH 时必须保留 MySQL TLS。
+同时配置两组时，代理连接跳板机，再由跳板机建立到 MySQL 的转发通道。无需手动开启本地转发端口。任何一跳失败都会终止连接。MySQL TLS 默认关闭。HTTPS 代理证书和 SSH 主机密钥仍独立校验，最后一跳可能未加密。
 
 ## 本地服务与令牌认证
 
-使用 Streamable HTTP 时，单独启动服务进程。在该进程的环境中保留多连接示例里的数据库变量，添加以下配置，只开放开发工具。
+使用 Streamable HTTP 时，单独启动服务进程。在该进程的环境中保留多连接示例里的数据库变量，添加以下配置，只开放开发连接。
 
 ```json
 {
@@ -158,23 +229,17 @@ SHOW INDEX FROM purchases;
 }
 ```
 
-运行 `npx -y @acexy/mysql-mcp`，在客户端连接 `http://127.0.0.1:8080/mcp`。每次请求都需携带 `Authorization: Bearer YOUR_RANDOM_TOKEN`。请使用独立的高强度随机令牌，持有同一令牌的客户端共享权限。切回 stdio 时省略 HTTP 专用变量。
+运行 `npx -y @acexy/mysql-mcp` 启动服务，在客户端连接 `http://127.0.0.1:8080/mcp`。每次请求都需携带 `Authorization: Bearer YOUR_RANDOM_TOKEN`。请使用独立的高强度随机令牌，持有同一令牌的客户端共享权限。切回 stdio 时省略 HTTP 专用变量。
 
-| 变量 | 默认值 | 规则 |
-| --- | --- | --- |
-| `MCP_MYSQL_HTTP_TOKEN` | 必填 | Bearer 令牌，不能包含空白字符。 |
-| `MCP_MYSQL_HTTP_PROFILES` | 必填 | 以逗号分隔的已配置别名子集。 |
-| `MCP_MYSQL_HTTP_HOST` | `127.0.0.1` | 只允许数字回环地址。请求 Host 必须与监听地址及端口一致。 |
-| `MCP_MYSQL_HTTP_PORT` | `8080` | 1–65535 |
-| `MCP_MYSQL_HTTP_PATH` | `/mcp` | 固定端点，不带查询参数。 |
-| `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | 空 | 逗号分隔的精确来源，例如 `https://client.example.com`。默认拒绝带 Origin 的请求。 |
+监听地址、路径和来源限制见[HTTP 参数](#http)。
 
 ## 查询语句与返回结果
 
-例如，需要查询带单引号的文本时，可以这样调用 `mysql_dev_execute`。SQL 里的占位符不加引号，值通过参数单独传入。
+例如，需要查询带单引号的文本时，可以这样调用 `sql_execute`。SQL 里的占位符不加引号，值通过参数单独传入。
 
 ```json
 {
+  "profile": "dev",
   "sql": "SELECT ? AS sample",
   "params": [
     "O'Reilly"
@@ -189,7 +254,7 @@ SHOW INDEX FROM purchases;
 ```
 
 - `sql` 为单条 UTF-8 语句，最多 64 KiB。可选的 `params` 最多接受 128 个按位置绑定的字符串，每个最多 64 KiB。标识符不能作为值绑定。
-- 可用 `SHOW TABLES`、`SHOW COLUMNS FROM purchases`、`SHOW INDEX FROM purchases` 或 `EXPLAIN SELECT …` 查看结构和计划。授权库列表见工具描述。`SHOW DATABASES`、`USE`、可执行注释、优化器提示、例程及未经许可的函数会被拒绝。
+- 可用 `SHOW TABLES`、`SHOW COLUMNS FROM purchases`、`SHOW INDEX FROM purchases` 或 `EXPLAIN SELECT …` 查看结构和计划。使用 `list_database_profiles` 获取授权库列表。`SHOW DATABASES`、`USE`、可执行注释、优化器提示、例程及未经许可的函数会被拒绝。
 - 查询返回 JSON 文本，包含 `columns`、`rows` 和 `truncated`。每行是数组，可保留同名列。整数以字符串表示，非 UTF-8 字节使用 `base64` 对象。数据库返回值应当作不可信数据处理。
 - 写入返回字符串形式的 `affectedRows` 和可选的 `lastInsertId`。`MAX_ROWS` 只限制返回行数，不限制 UPDATE 或 DELETE 的作用范围。
 
@@ -199,43 +264,104 @@ SHOW INDEX FROM purchases;
 
 | 现象 | 排查方法 |
 | --- | --- |
-| 找不到工具 | 检查连接别名、权限开关、HTTP 可见列表以及是否使用了 JSON 模式，然后重启客户端。 |
+| `CONFIGURATION_CHANGED` | 重新列举并确认目标。不要自动重试结果不明的写入。 |
+| `PERMISSION_DENIED` | 停止调用。核对环境、操作权限、对象检查和账号授权。 |
+| `RELOAD_BUSY` / `RELOAD_FAILED` | 已有重载正在进行，或文件校验、建池失败。检查原因并确认当前版本。 |
+| `RESTART_REQUIRED` | 传输方式或 HTTP 设置发生变化，需要重启服务。 |
+| MySQL 1045 / 3159 | 分别核对认证与允许的来源，或服务端对安全传输的要求。 |
+| 找不到连接 | 检查当前配置来源、连接别名、权限开关和 HTTP 可见列表。修改 YAML 后重载，修改环境变量后重启。 |
 | 能连上但查询失败 | 检查 MySQL 8.x 会话、`utf8mb4`、库名大小写、InnoDB 基础表类型与元数据可见性。 |
 | 经 SSH 连接时 TLS 报错 | 独立核对 MySQL 证书对应的 CA 和 `TLS_SERVER_NAME`，以及 SSH 主机密钥。 |
 | HTTP 401 / 403 / 404 | 依次核对令牌、Origin、Host、端口和路径。 |
 
-## 旧版配置文件
-
-已有部署可使用 `npx -y @acexy/mysql-mcp --config /absolute/path/to/config.json` 或设置 `MCP_MYSQL_CONFIG`，两者选一。不要混用文件配置和 `MCP_MYSQL_PROFILES` 或各连接的环境变量配置。[配置示例文件](../config.example.json)中的 `profiles` 以连接别名为键，每个连接的 `address` 填写主机和端口，`database` 填写单个库名。JSON 中的相对路径基于配置文件所在目录，`passwordEnv` 指向保存密码的环境变量名。
-
-该模式每个连接只对应一个数据库，保留 `mysql_profiles` 和 `mysql_query` 两个只读工具。调用 `mysql_query` 时传入 `profile`、`sql` 和可选的 `params`。
-
 ## 环境变量与默认值
 
-服务启动时读取环境变量，修改后需重启。客户端 `env` 中的值均为字符串。未使用的配置直接省略。空值、未知的 `MCP_MYSQL_*` 变量和名称冲突会导致启动失败。布尔值只接受小写 `true` 和 `false`。
+环境直配时省略 `MCP_MYSQL_CONFIG_YAML`。服务启动时读取环境变量，修改后需重启。客户端 `env` 中的值均为字符串。未使用的配置直接省略。空值、未知的 `MCP_MYSQL_*` 变量和名称冲突会导致启动失败。布尔值只接受小写 `true` 和 `false`。
 
-| 全局变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `MCP_MYSQL_PROFILES` | 必填 | 环境变量模式必填，1 至 32 个不同的连接别名，用逗号分隔。 |
-| `MCP_MYSQL_TRANSPORT` | `stdio` | 可选 `stdio` 或 `http`。 |
-| `MCP_MYSQL_LOG_LEVEL` | `info` | 可选 `error`、`warn`、`info`、`debug`。日志写入标准错误。 |
-| `MCP_MYSQL_CONFIG` | — | [JSON 兼容模式](#旧版配置文件)的配置文件绝对路径。 |
+环境变量中的列表用逗号分隔，YAML 中使用列表。文件使用绝对路径，端口为 1 至 65535，数量和字节数为正整数，时长使用带单位的正值，如 `500ms` 或 `15s`。标为 — 的可选项不用时直接省略。
 
-别名须匹配 `^[a-z][a-z0-9_]{0,47}$`，保留名 `http` 不可用。环境变量中的别名转为大写。例如 `prod` 的每个后缀前都加 `MCP_MYSQL_PROD_`。不要同时使用 `dev` 和 `dev_ssh`，两者可能生成同一个 `MCP_MYSQL_DEV_SSH_HOST`。
+| 变量 | YAML | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `MCP_MYSQL_CONFIG_YAML` | — | — | 唯一配置文件的绝对路径。 |
+| `MCP_MYSQL_TRANSPORT` | `transport` | `stdio` | 可选 `stdio` 或 `http`。 |
+| `MCP_MYSQL_PROFILES` | `databases` | 必填 | 1 至 32 个不同的别名。YAML 使用映射的键作为别名。 |
 
-| 后缀 | 默认值 | 说明 |
-| --- | --- | --- |
-| `DESCRIPTION` | 别名 | 客户端可见，请勿放入敏感信息。 |
-| `HOST` | 必填 | MySQL 主机，不带协议或端口。 |
-| `PORT` | 3306 | TCP 端口，范围 1 至 65535。 |
-| `DATABASE` | 必填 | 逗号分隔，精确匹配库名。不支持通配符、重复项或系统库。 |
-| `DEFAULT_DATABASE` | 首个库 | 必须属于 `DATABASE` 列表。 |
-| `USER`, `PASSWORD` | 必填 | MySQL 用户名和密码。用户名不影响工具授权。 |
-| `TLS_CA_FILE` | 系统信任库 | 可信 CA 证书文件的绝对路径，PEM 格式。 |
-| `TLS_SERVER_NAME` | `HOST` | MySQL 证书预期主机名。 |
-| `LOCAL_WITHOUT_TLS` | `false` | 仅限直连数字回环地址，不能与 TLS 参数、代理或 SSH 组合。 |
-| `CONNECT_TIMEOUT` | `8s` | 拨号超时。 |
-| `QUERY_TIMEOUT` | `15s` | 包括等待连接和读取结果的时间。 |
-| `MAX_OPEN_CONNS` | 4 | 每个连接池最多打开的连接数。 |
-| `MAX_ROWS` | 500 | 最多返回的行数。 |
-| `MAX_RESULT_BYTES` | 524288 | 结果 JSON 的字节预算，不含 MCP 外层封装。 |
+### HTTP
+
+仅在 `transport: http` 时使用。stdio 模式省略整组。
+
+| 变量 | YAML | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `MCP_MYSQL_HTTP_TOKEN` | `http.token` | 必填 | 不含空白字符的 Bearer 令牌。 |
+| `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | 必填 | 令牌持有者可见的已配置别名列表。 |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | 仅允许数字回环地址。请求 Host 必须匹配监听地址和端口。 |
+| `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | 监听端口。 |
+| `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | 以斜杠开头的端点路径，不含查询参数或片段。 |
+| `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | 精确来源列表，如 `https://client.example.com`。默认拒绝带 Origin 的请求。 |
+
+环境变量中的别名转为大写。例如 `prod` 的每个后缀都要加 `MCP_MYSQL_PROD_` 前缀。各连接独立应用默认值，不继承其他连接的配置。下表的 YAML 路径相对于 `databases.prod`，例如 `limits.maxRows` 表示在 `limits` 下填写 `maxRows`。
+
+### MySQL
+
+库名区分大小写，最多 64 个字符。禁止重复、通配符和系统库（`mysql`、`sys`、`information_schema`、`performance_schema`）。指定 CA 或证书名会自动启用 TLS，此时显式关闭会导致校验失败。
+
+| 后缀 | YAML | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `HOST` | `host` | 必填 | MySQL 主机，不含协议和端口。 |
+| `PORT` | `port` | `3306` | MySQL 端口。 |
+| `USER` | `user` | 必填 | MySQL 用户名。 |
+| `PASSWORD` | `password` | 必填 | MySQL 密码。 |
+| `DATABASE` | `database` | 必填 | 精确库名。YAML 接受单个库名或列表。 |
+| `DEFAULT_DATABASE` | `defaultDatabase` | 首个库 | 必须属于授权库列表。 |
+| `DESCRIPTION` | `description` | 别名 | 客户端可见，不要包含敏感信息。 |
+| `TLS_ENABLED` | `tls` | `false` | 设为 true 启用 MySQL TLS 并验证证书。YAML 可写 `tls: true` 或在映射中设置 `tls.enabled`。 |
+| `TLS_CA_FILE` | `tls.caFile` | 系统信任库 | PEM 格式的可信 CA 文件，替代系统信任库。 |
+| `TLS_SERVER_NAME` | `tls.serverName` | `HOST` | MySQL 证书预期名称。 |
+
+### 操作权限
+
+环境变量分别开关各项权限。YAML 列表覆盖默认权限，同时允许查询和更新时写 `permissions: [select, update]`。
+
+| 后缀 | YAML | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `ALLOW_SELECT` | `permissions: [select]` | `true` | 查询及支持的元数据语句。 |
+| `ALLOW_INSERT` | `permissions: [insert]` | `false` | 新增数据。 |
+| `ALLOW_UPDATE` | `permissions: [update]` | `false` | 修改数据。 |
+| `ALLOW_DELETE` | `permissions: [delete]` | `false` | 删除数据。 |
+| `ALLOW_DDL` | `permissions: [ddl]` | `false` | 支持的表和索引变更。 |
+
+### 资源限制
+
+| 后缀 | YAML | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `CONNECT_TIMEOUT` | `limits.connectTimeout` | `8s` | 拨号超时。 |
+| `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | 包括等待连接和读取结果的时间。 |
+| `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | 每个池最多打开的连接数。 |
+| `MAX_ROWS` | `limits.maxRows` | `500` | 最多返回的行数。 |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。 |
+
+### 代理参数
+
+不使用代理时省略整组。
+
+| 后缀 | YAML | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `PROXY_TYPE` | `proxy.type` | 必填 | 可选 `socks5`、`http-connect`、`https-connect`。 |
+| `PROXY_HOST` | `proxy.host` | 必填 | 代理主机。 |
+| `PROXY_PORT` | `proxy.port` | 必填 | 代理端口。 |
+| `PROXY_USER` | `proxy.user` | — | 与代理密码一起提供，禁止用于 `http-connect`。 |
+| `PROXY_PASSWORD` | `proxy.password` | — | 与代理用户名一起提供。 |
+
+### SSH
+
+不使用 SSH 时省略整组。
+
+| 后缀 | YAML | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `SSH_HOST` | `ssh.host` | 必填 | 跳板主机。 |
+| `SSH_PORT` | `ssh.port` | `22` | 跳板端口。 |
+| `SSH_USER` | `ssh.user` | 必填 | SSH 登录用户名。 |
+| `SSH_KNOWN_HOSTS` | `ssh.knownHosts` | 必填 | 主机密钥校验文件。 |
+| `SSH_AGENT` | `ssh.agent` | `false` | 使用 `SSH_AUTH_SOCK` 指定的代理程序，与私钥文件互斥。 |
+| `SSH_KEY_FILE` | `ssh.keyFile` | — | 未使用 SSH Agent 时必填。 |
+| `SSH_KEY_PASSPHRASE` | `ssh.keyPassphrase` | — | 仅用于加密私钥文件。 |
