@@ -49,11 +49,13 @@ func validDatabase(s string) bool {
 
 func list(s string) ([]string, error) {
 	var out []string
+	seen := make(map[string]struct{})
 	for _, item := range strings.Split(s, ",") {
 		item = strings.TrimSpace(item)
-		if item == "" || slices.Contains(out, item) {
+		if _, exists := seen[item]; item == "" || exists {
 			return nil, errors.New("empty or duplicate list entry")
 		}
+		seen[item] = struct{}{}
 		out = append(out, item)
 	}
 	return out, nil

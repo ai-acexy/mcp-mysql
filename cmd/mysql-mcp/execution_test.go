@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -18,7 +19,7 @@ import (
 
 type countingConnector struct {
 	driver.Connector
-	session *countingSession
+	session mysqlSession
 }
 
 func (c countingConnector) Connect(context.Context) (driver.Conn, error) { return c.session, nil }
@@ -56,12 +57,13 @@ func (r *oneRow) Next(dst []driver.Value) error {
 func TestExecutionRoundTrips(t *testing.T) {
 	s := &countingSession{}
 	db := &profilePool{}
-	db.DB = sql.OpenDB(keepAliveConnector{Connector: countingConnector{session: s}, health: &db.health})
+	db.DB = sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})
 	defer db.Close()
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: time.Second, MaxRows: 10, MaxBytes: 256}
+	gate := queryTarget{pool: db}
+	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 10, MaxBytes: 256}
 	stmt := statement{SQL: "SELECT * FROM a JOIN b ON a.id=b.id JOIN c ON b.id=c.id"}
 	for i := 0; i < 2; i++ {
-		raw, err := runQuery(t.Context(), db.DB, p, stmt)
+		raw, err := gate.runQuery(t.Context(), p, stmt)
 		if err != nil || !json.Valid(raw) || !strings.Contains(string(raw), `["1",null,{"base64":"/w=="}]`) {
 			t.Fatalf("result %s %v", raw, err)
 		}
@@ -71,13 +73,13 @@ func TestExecutionRoundTrips(t *testing.T) {
 		t.Fatalf("unexpected database calls %v", s.calls)
 	}
 	p.MaxBytes--
-	raw, err := runQuery(t.Context(), db.DB, p, stmt)
+	raw, err := gate.runQuery(t.Context(), p, stmt)
 	if err != nil || !json.Valid(raw) || !strings.Contains(string(raw), `"rows":[],"truncated":true`) {
 		t.Fatal("budget", string(raw), err)
 	}
-	db.health.record(nil)
+	db.health.update(true)
 	s.fail = true
-	_, _, err = execute(t.Context(), db, p, stmt)
+	_, _, err = gate.execute(t.Context(), p, stmt)
 	if !connectionFailure(err) || !db.health.expires.IsZero() {
 		t.Fatal("stale cache", err)
 	}
@@ -86,7 +88,7 @@ func TestExecutionRoundTrips(t *testing.T) {
 func TestPrecheckAndLargeCell(t *testing.T) {
 	p := config.Profile{Allow: config.Permissions{Update: true}, QueryTimeout: time.Second}
 	for stmt, want := range map[string]string{"UPDATE items SET n=1": "REVISION_REQUIRED", "DELETE FROM items": "PERMISSION_DENIED", "SELECT 1": "PERMISSION_DENIED"} {
-		_, err := runQuery(t.Context(), nil, p, statement{SQL: stmt})
+		_, err := (queryTarget{}).runQuery(t.Context(), p, statement{SQL: stmt})
 		if err == nil || toolDiagnostic(err).Code != want {
 			t.Fatal(stmt, err)
 		}
@@ -108,6 +110,110 @@ func BenchmarkOversizeCell(b *testing.B) {
 	for b.Loop() {
 		budget = 512 << 10
 		cell.Scan(src)
+	}
+}
+
+func TestEscapedCellBudget(t *testing.T) {
+	for _, value := range []string{"abc甲", "\x00\b\f\n\r\t\"\\", "<>&\u2028\u2029", strings.Repeat("&", 1<<16)} {
+		raw, _ := json.Marshal(value)
+		for _, delta := range []int{-1, 0} {
+			left := len(raw) + delta
+			var got any
+			cell := resultCell{&got, &left}
+			if err := cell.Scan([]byte(value)); err != nil || left != delta || delta < 0 && got != nil || delta == 0 && got != value {
+				t.Fatalf("length %d, remaining %d, delta %d", len(value), left, delta)
+			}
+		}
+	}
+}
+
+// 模拟驱动已经读入的大行，覆盖扫描、截断和 MCP 结果封装，排除网络和驱动读包。
+type largeRowSession struct {
+	countingSession
+	data []byte
+}
+
+func (s *largeRowSession) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &oneRow{values: []driver.Value{s.data}}, nil
+}
+
+func BenchmarkLargeRowResponse(b *testing.B) {
+	for _, tc := range []struct {
+		name, text string
+		size       int
+		truncated  bool
+	}{{"fits", "a", 480 << 10, false}, {"escaped", "&", 480 << 10, true}, {"oversized", "a", 8 << 20, true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := []byte(strings.Repeat(tc.text, tc.size))
+			db := &profilePool{}
+			db.DB = sql.OpenDB(largeRowConnector{data: data})
+			defer db.Close()
+			g := queryTarget{pool: db}
+			p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 1, MaxBytes: 512 << 10}
+			b.ReportAllocs()
+			for b.Loop() {
+				result, _, err := g.execute(b.Context(), p, statement{SQL: "SELECT v FROM t"})
+				if err != nil {
+					b.Fatal(err)
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil || bytes.Contains(encoded, []byte(`\"truncated\":true`)) != tc.truncated {
+					b.Fatal(err, len(encoded))
+				}
+			}
+		})
+	}
+}
+
+type largeRowConnector struct {
+	driver.Connector
+	data []byte
+}
+
+func (c largeRowConnector) Connect(context.Context) (driver.Conn, error) {
+	return &sessionConn{mysqlSession: &largeRowSession{data: c.data}, initialized: true}, nil
+}
+
+type writeResult struct {
+	id    int64
+	idErr error
+}
+
+func (r writeResult) RowsAffected() (int64, error) { return 1, nil }
+func (r writeResult) LastInsertId() (int64, error) { return r.id, r.idErr }
+
+type writeSession struct {
+	countingSession
+	result writeResult
+	err    error
+}
+
+func (s *writeSession) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return s.result, s.err
+}
+
+func TestMutationResult(t *testing.T) {
+	s := &writeSession{}
+	db := sql.OpenDB(countingConnector{session: s})
+	defer db.Close()
+	conn := borrow(t, db)
+	defer conn.Close()
+	s.result.id = -1
+	data, err := mutate(t.Context(), conn, "INSERT INTO t VALUES (1)", nil)
+	if err != nil || !strings.Contains(string(data), `"lastInsertId":"18446744073709551615"`) {
+		t.Fatal(string(data), err)
+	}
+	s.result.idErr = errors.New("unavailable")
+	if data, err = mutate(t.Context(), conn, "INSERT INTO t VALUES (1)", nil); err != nil || string(data) != `{"affectedRows":"1"}` {
+		t.Fatal(string(data), err)
+	}
+	for code, unknown := range map[uint16]bool{1062: true, 1205: true, 1064: false, 1142: false} {
+		s.err = &mysql.MySQLError{Number: code}
+		_, err := mutate(t.Context(), conn, "INSERT INTO t VALUES (1),(2)", nil)
+		d := toolDiagnostic(err)
+		if d.MySQLCode != code || d.OutcomeUnknown != unknown || unknown && !strings.Contains(d.Hint, "Never retry automatically") {
+			t.Fatal(code, d)
+		}
 	}
 }
 
@@ -173,7 +279,7 @@ func (s *retrySession) ExecContext(context.Context, string, []driver.NamedValue)
 }
 
 func TestReadReconnect(t *testing.T) {
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true, Update: true, DDL: true}, QueryTimeout: time.Second, MaxRows: 10, MaxBytes: 256}
+	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true, Update: true, DDL: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 10, MaxBytes: 256}
 	for _, tc := range []struct {
 		stage, sql                   string
 		failure                      error
@@ -198,10 +304,11 @@ func TestReadReconnect(t *testing.T) {
 	} {
 		t.Run(tc.stage+"_"+tc.code, func(t *testing.T) {
 			c := &retryConnector{stage: tc.stage, failure: tc.failure, permanent: tc.permanent}
-			db := sql.OpenDB(keepAliveConnector{Connector: c, health: &poolHealth{}})
+			db := sql.OpenDB(sessionConnector{Connector: c})
 			defer db.Close()
 			revision := 1
-			raw, err := runQuery(t.Context(), db, p, statement{SQL: tc.sql, Revision: &revision})
+			gate := queryTarget{pool: &profilePool{DB: db}}
+			raw, err := gate.runQuery(t.Context(), p, statement{SQL: tc.sql, Revision: &revision})
 			if c.connects != tc.connections || c.queries != tc.queries || c.writes != tc.writes {
 				t.Fatalf("connects=%d queries=%d writes=%d err=%v", c.connects, c.queries, c.writes, err)
 			}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,6 +60,67 @@ func TestHTTPBoundary(t *testing.T) {
 		if w.Code != tc.code {
 			t.Errorf("got %d want %d", w.Code, tc.code)
 		}
+	}
+}
+
+func toolPost(ctx context.Context, url, body string) *http.Request {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer placeholder")
+	req.Header.Set("MCP-Protocol-Version", "2025-06-18")
+	return req
+}
+
+func TestHTTPBodyLimit(t *testing.T) {
+	h := &config.HTTP{Address: "127.0.0.1:8080", Path: "/mcp", Token: "placeholder"}
+	handler := httpHandler(newServer(&databaseRuntime{}), h)
+	const body = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	for _, tc := range []struct{ size, status int }{{maxHTTPBody, 200}, {maxHTTPBody + 1, 413}} {
+		req := toolPost(t.Context(), "http://"+h.Address+h.Path, body+strings.Repeat(" ", tc.size-len(body)))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.status || w.Code == 200 && !strings.Contains(w.Body.String(), "sql_execute") {
+			t.Fatalf("body %d, status %d", tc.size, w.Code)
+		}
+	}
+}
+
+func TestHTTPDisconnect(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	s := newServer(&databaseRuntime{})
+	mcp.AddTool(s, &mcp.Tool{Name: "block"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			close(stopped)
+		case <-time.After(5 * time.Second):
+		}
+		return toolFailure(context.Canceled), nil, nil
+	})
+	ts := httptest.NewUnstartedServer(nil)
+	ts.Config.Handler = httpHandler(s, &config.HTTP{Address: ts.Listener.Addr().String(), Path: "/mcp", Token: "placeholder"})
+	ts.Start()
+	defer ts.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := toolPost(ctx, ts.URL+"/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"block","arguments":{}}}`)
+	go func() {
+		if resp, err := ts.Client().Do(req); err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not observe HTTP disconnect")
 	}
 }
 

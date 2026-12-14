@@ -78,7 +78,13 @@ func TestReloadDatabase(t *testing.T) {
 		}
 	}
 	write(base + strings.Replace(dev, "placeholder", "rotated", 1) + "  fresh: {host: 127.0.0.1, port: 1, database: fresh, user: u, password: placeholder}\n")
+	changed := rt.active.Done()
 	msg := callMCP(t, cs, "reload_database", map[string]any{}, false)
+	select {
+	case <-changed:
+	default:
+		t.Fatal("old requests did not observe the revision switch")
+	}
 	var result reloadResult
 	if json.Unmarshal([]byte(msg), &result) != nil || result.Revision != initial+1 || result.ConnectionVerified ||
 		!strings.Contains(result.NextAction, "sql_execute") || !result.ReloadSupported || len(result.Profiles) != 3 {
@@ -249,31 +255,64 @@ func TestProbeFailures(t *testing.T) {
 	}
 }
 
+type pendingSession struct {
+	countingSession
+	started chan struct{}
+	finish  chan struct{}
+}
+
+func (s *pendingSession) QueryContext(ctx context.Context, sql string, args []driver.NamedValue) (driver.Rows, error) {
+	if sql == "SELECT 1" {
+		close(s.started)
+		select {
+		case <-s.finish:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.countingSession.QueryContext(ctx, sql, args)
+}
+
 func TestReloadDrainsOutsideLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.yaml")
 	if err := os.WriteFile(path, []byte("databases:\n  new: {host: 127.0.0.1, port: 1, user: u, password: placeholder, database: d}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	old := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { return nil }})}
-	rt := databaseRuntime{revision: 1, spec: config.Config{YAMLPath: path, Profiles: map[string]config.Profile{"old": {}}}, dbs: map[string]*profilePool{"old": old}}
+	session := &pendingSession{started: make(chan struct{}), finish: make(chan struct{})}
+	old := &profilePool{DB: sql.OpenDB(sessionConnector{countingConnector{session: session}})}
+	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: 5 * time.Second, MaxBytes: 256, MaxRows: 1}
+	rt := databaseRuntime{revision: 1, spec: config.Config{YAMLPath: path, Profiles: map[string]config.Profile{"old": p}}, dbs: map[string]*profilePool{"old": old}}
+	rt.active, rt.expire = context.WithCancel(t.Context())
 	defer rt.close()
-	old.users.Add(1)
+	query := make(chan error, 1)
+	go func() {
+		_, _, err := rt.execute(t.Context(), nil, statement{Profile: "old", SQL: "SELECT 1"})
+		query <- err
+	}()
+	select {
+	case <-session.started:
+	case err := <-query:
+		t.Fatal("query did not start", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("query timed out before reload")
+	}
 	done := make(chan error, 1)
 	go func() { _, err := rt.reload(t.Context()); done <- err }()
 	select {
 	case err := <-done:
-		pending := rt.retiring.Load()
-		old.users.Done()
-		if err != nil || pending != 1 || rt.revision != 2 {
+		if err != nil || rt.revision != 2 {
 			t.Fatal("reload", err)
 		}
 	case <-time.After(3 * time.Second):
-		old.users.Done()
 		t.Fatal("reload waited for the old request")
 	}
 	rt.cleanup.Wait()
 	if old.Ping() == nil {
 		t.Fatal("retired pool still open")
+	}
+	close(session.finish)
+	if err := <-query; err != nil || session.closed.Load() != 1 {
+		t.Fatal("retirement interrupted the query or leaked its connection", err)
 	}
 }
 

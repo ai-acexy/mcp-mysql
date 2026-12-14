@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -31,7 +30,7 @@ func missing(operation string) *Rejection {
 
 // 只提前拒绝不依赖会话模式的明确错误。注释、CTE、复合权限等仍由完整 AST 授权。
 func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
-	if len(sql) == 0 || len(sql) > 64<<10 || !utf8.ValidString(sql) || strings.IndexByte(sql, 0) >= 0 {
+	if !validSQLText(sql) {
 		return unsupported
 	}
 	text := strings.TrimSpace(sql)

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"github.com/go-sql-driver/mysql"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
@@ -267,6 +269,9 @@ func TestRouteMatrix(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), path, "-test.run=^TestRouteMatrix$", "-test.v", "-test.timeout=60s")
 		temp := t.TempDir()
 		cmd.Env = []string{"ROUTE_TEST_CHILD=1", "GODEBUG=x509usefallbackroots=1", "MYSQL_TEST_PORT=" + os.Getenv("MYSQL_TEST_PORT"), "TMPDIR=" + temp, "TMP=" + temp, "TEMP=" + temp}
+		if os.Getenv("MYSQL_TEST_PORT") != "" && os.Getenv("MYSQL_TEST_QUERY") == "1" {
+			cmd.Env = append(cmd.Env, "MYSQL_TEST_USER="+os.Getenv("MYSQL_TEST_USER"), "MYSQL_TEST_PASSWORD="+os.Getenv("MYSQL_TEST_PASSWORD"), "MYSQL_TEST_QUERY=1")
+		}
 		out, err := cmd.CombinedOutput()
 		t.Logf("%s", out)
 		if err != nil {
@@ -318,10 +323,11 @@ func TestRouteMatrix(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer conn.Close()
+					// SSH 确认通道后才计数，完成数据往返可确保转发端已进入 relay。
+					check(t, conn)
 					if (proxyHits.Load() == 1) != (p.Proxy != nil) || (sshHits.Load() == 1) != jump {
 						t.Fatal("unexpected route")
 					}
-					check(t, conn)
 				})
 			}
 		}
@@ -359,6 +365,33 @@ func TestRouteMatrix(t *testing.T) {
 				}
 			})
 		})
+		if os.Getenv("MYSQL_TEST_QUERY") == "1" {
+			t.Run("MySQLQuery", func(t *testing.T) {
+				target := net.JoinHostPort("127.0.0.1", port)
+				matrix(t, target, func(t *testing.T, c net.Conn) {
+					cfg := mysql.NewConfig()
+					cfg.User, cfg.Passwd = os.Getenv("MYSQL_TEST_USER"), os.Getenv("MYSQL_TEST_PASSWORD")
+					if cfg.User == "" || cfg.Passwd == "" {
+						t.Fatal("missing local MySQL settings")
+					}
+					cfg.Net, cfg.Addr, cfg.Logger = "tcp", target, &mysql.NopLogger{}
+					// 仅交付已建立的隧道，连接失败时禁止驱动改走直连。
+					cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) { return c, nil }
+					connector, err := mysql.NewConnector(cfg)
+					if err != nil {
+						t.Fatal("invalid test connector")
+					}
+					db := sql.OpenDB(connector)
+					defer db.Close()
+					ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+					defer cancel()
+					var value int
+					if err := db.QueryRowContext(ctx, "SELECT ? + 1", 41).Scan(&value); err != nil || value != 42 {
+						t.Fatal("MySQL login or bound query failed")
+					}
+				})
+			})
+		}
 	}
 	t.Run("failures", func(t *testing.T) {
 		for _, failure := range []string{

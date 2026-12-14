@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -16,7 +17,7 @@ func sessionMode(ctx context.Context, conn *sql.Conn, database string) (string, 
 	var mode string
 	var initialized bool
 	err := conn.Raw(func(c any) error {
-		session := c.(*keepAliveConn)
+		session := c.(*sessionConn)
 		mode, initialized = session.mode, session.initialized
 		return nil
 	})
@@ -39,7 +40,7 @@ func sessionMode(ctx context.Context, conn *sql.Conn, database string) (string, 
 		}
 	}
 	err = conn.Raw(func(c any) error {
-		session := c.(*keepAliveConn)
+		session := c.(*sessionConn)
 		session.mode, session.initialized = mode, true
 		return nil
 	})
@@ -54,16 +55,18 @@ func mutate(ctx context.Context, conn *sql.Conn, statement string, values []any)
 	r, err := conn.ExecContext(ctx, statement, values...)
 	if err != nil {
 		var server *mysql.MySQLError
-		if !errors.As(err, &server) {
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			}
-			d := databaseError("write", err)
-			d.OutcomeUnknown = true
-			d.Hint = "Verify the write outcome. Never retry automatically. " + d.Hint
+		if !errors.As(err, &server) && ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		d := databaseError("write", err)
+		// 明确的解析或授权失败没有执行用户写入。其他服务端错误可能发生在部分写入之后。
+		switch d.MySQLCode {
+		case 1064, 1142, 1143:
 			return nil, d
 		}
-		return nil, databaseError("write", err)
+		d.OutcomeUnknown = true
+		d.Hint = "Changes may have been applied in part or in full. Verify before retrying. Never retry automatically. " + d.Hint
+		return nil, d
 	}
 	rows, err := r.RowsAffected()
 	if err != nil {
@@ -71,10 +74,10 @@ func mutate(ctx context.Context, conn *sql.Conn, statement string, values []any)
 		d.OutcomeUnknown = true
 		return nil, d
 	}
-	id, _ := r.LastInsertId()
 	out := map[string]string{"affectedRows": fmt.Sprint(rows)}
-	if id != 0 {
-		out["lastInsertId"] = fmt.Sprint(id)
+	if id, err := r.LastInsertId(); err == nil && id != 0 {
+		// 驱动将 MySQL OK 包的 uint64 原样转换为 int64，按原位模式恢复。
+		out["lastInsertId"] = strconv.FormatUint(uint64(id), 10)
 	}
 	return json.Marshal(out)
 }

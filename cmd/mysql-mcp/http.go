@@ -11,7 +11,12 @@ import (
 	"time"
 )
 
-const maxHTTPRequests = 32
+const (
+	maxHTTPRequests = 32
+	maxHTTPBody     = 10 << 20
+)
+
+type httpRequestKey struct{}
 
 // 只约束单次输出，避免等待 SQL 或流式消息时耗尽固定的总写入时限。
 type streamWriter struct{ http.ResponseWriter }
@@ -64,7 +69,9 @@ func protected(h *config.HTTP, next http.Handler) http.Handler {
 			http.Error(w, "Server busy. Try again later.", http.StatusTooManyRequests)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBody)
+		// 旧协议的 SDK 会剥离取消信号。无状态模式下工具调用只属于本次 POST。
+		r = r.WithContext(context.WithValue(r.Context(), httpRequestKey{}, r.Context()))
 		stream := streamWriter{w}
 		defer stream.arm() // 覆盖 net/http 在处理函数返回后的最终刷新。
 		next.ServeHTTP(stream, r)
@@ -72,7 +79,11 @@ func protected(h *config.HTTP, next http.Handler) http.Handler {
 }
 
 func httpHandler(s *mcp.Server, h *config.HTTP) http.Handler {
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{
+		Stateless:                    true,
+		MaxRequestBodyBytes:          maxHTTPBody,
+		PropagateRequestCancellation: true,
+	})
 	return protected(h, handler)
 }
 func serveHTTP(ctx context.Context, s *mcp.Server, h *config.HTTP) error {

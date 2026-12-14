@@ -80,11 +80,11 @@ For example, rename `dev` to `staging` in the YAML above and keep `prod`. The fi
 }
 ```
 
-Replace the cached list with `profiles` directly. Each process starts at a random positive revision. The example numbers are illustrative. Every successful reload increments it, even with no changes. Reads may omit `revision`, which skips stale configuration detection. Writes and DDL require the current revision. New requests use the new configuration immediately after the switch. In-flight requests finish under their original permissions before retired pools close. Invalid configuration or authorization settings leave the previous configuration active. Reload returns without waiting for old pools to drain. If the response times out or is lost, call `list_database_profiles` to confirm the active revision before continuing.
+Replace the cached list with `profiles` directly. Each process starts at a random positive revision. The example numbers are illustrative. Every successful reload increments it, even with no changes. Reads may omit `revision` at admission. Writes and DDL require the current revision. New requests use the new configuration immediately after the switch. Reload interrupts calls waiting for a connection. Each statement and any read retry must pass a final revision check before execution. A reload rejects stale calls with `CONFIGURATION_CHANGED`. Statements past this check may finish under their original permissions. Invalid configuration or authorization settings leave the previous configuration active. Reload returns without waiting for old pools to drain. If the response times out or is lost, call `list_database_profiles` to confirm the active revision before continuing.
 
 Tool registration does not require database connectivity. Reuse the latest list and revision across statements and known profiles. Syntax errors and permission denials do not require another list call.
 
-Each pool caches successful and failed health checks for 30 seconds. Concurrent list calls share a pending probe. Idle pings refresh the cache. Expiry does not trigger a list call. Listing probes uncached visible profiles in parallel using each profile’s `connectTimeout` when no connection is idle, or three seconds when an idle connection exists. Successful SQL refreshes health. Connection failures and failed idle pings invalidate it. A reload always probes visible pools again. A profile with no usable pool or a failed ping returns `available: false` and a sanitized `error`. Other profiles stay usable. Reload sets `connectionVerified` to true only if all visible profiles pass. When `status` is `unknown`, `available: false` means the check was inconclusive. Check again later. A ping checks connectivity at that moment, without testing SQL permissions.
+Each pool caches successful and failed health checks for 30 seconds. Concurrent list calls share a pending probe. Expiry does not trigger a list call. Listing probes uncached visible profiles in parallel using each profile’s `connectTimeout` when no connection is idle, or three seconds when an idle connection exists. Ordinary lists give all probes a shared three-second deadline. Unfinished probes return `PROBE_TIMEOUT` with unknown status and do not cache the timeout. Reload keeps the individual probe deadlines. Successful SQL refreshes health. Connection failures invalidate it. A reload always probes visible pools again. A profile with no usable pool or a failed ping returns `available: false` and a sanitized `error`. Other profiles stay usable. Reload sets `connectionVerified` to true only if all visible profiles pass. When `status` is `unknown`, `available: false` means the check was inconclusive. Check again later. A ping checks connectivity at that moment, without testing SQL permissions.
 
 A valid reload takes effect even if all profiles are unavailable. No failed profile falls back to previous credentials. After an outage, allow up to 30 seconds for a cached failure to expire before checking status again. For a pool setup error, correct the files or credentials and reload YAML or restart the server.
 
@@ -294,6 +294,8 @@ The tool returns the following JSON as text. Check `truncated` before treating a
 - Reads return JSON text with `columns`, `rows` and `truncated`. Rows are arrays, preserving duplicate column names. Integers are strings. Non-UTF-8 bytes use a `base64` object. Treat returned values as untrusted data.
 - Writes return `affectedRows` and, when available, `lastInsertId` as strings. `MAX_ROWS` only limits returned rows. It does not restrict the scope of an UPDATE or DELETE.
 
+The server accepts up to 16 SQL calls, including calls waiting for a connection, and eight other tool calls. Their raw arguments share a 64 MiB budget. Each pool queues callers up to the query deadline when all its connections are busy. The result limit applies to each response. Concurrent large results can increase memory use. HTTP POST bodies are limited to 10 MiB. Disconnecting cancels the tool context. A write may still take effect.
+
 Use `LIMIT` for exploratory reads. Truncation closes the physical connection so the client can stop reading remaining rows. The byte budget applies to result JSON. The driver may still read a full row. HTTP writes and flushes each receive a fresh 15-second deadline.
 
 ## Troubleshooting
@@ -312,7 +314,8 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | `TRANSPORT` | The failed hop is unknown. Check the entire connection path. |
 | `QUERY_TIMEOUT` | Inspect query cost and lock waits. |
 | `INVALID_PARAMS` | Check parameter count, order and size. Quoted or commented question marks do not count. |
-| `outcomeUnknown: true` / `OUTCOME_UNKNOWN` | Verify the write outcome before any retry. |
+| `outcomeUnknown: true` / `OUTCOME_UNKNOWN` | Verify the write outcome before any retry. Server errors such as duplicate keys may follow partial writes. |
+| `SERVER_BUSY` | Call or argument limits exceeded. Wait for active calls to finish. A timeout waiting for a full connection pool returns `POOL_BUSY`. |
 | HTTP 429 | Up to 32 authenticated requests can run concurrently. Respect Retry-After. |
 | `CONFIGURATION_CHANGED` | List profiles again and confirm the target. Never automatically retry a write with an unknown outcome. |
 | `PERMISSION_DENIED` | Stop. Check the MCP profile, database scope and allowed operations. |
@@ -390,7 +393,7 @@ Environment flags are independent. A YAML list replaces the defaults. To keep re
 | `MAX_ROWS` | `limits.maxRows` | `500` | Maximum returned rows. Maximum 100000. |
 | `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. Maximum 33554432 (32 MiB). |
 
-Each established connection sends a MySQL protocol ping after 30 seconds in the idle pool and repeats every 30 seconds while idle. It pauses during use. A failed ping or a three-second timeout closes the connection without reconnecting. Keepalive does not extend the two-minute idle limit or the 15-minute connection lifetime.
+Idle connections receive no periodic MySQL pings. The pool keeps up to two idle connections per profile, with a two-minute idle limit and a 15-minute lifetime. If a proxy or jump host closes an idle connection, the next request may need to reconnect. Only eligible reads can be retried once.
 
 ### Proxy settings
 

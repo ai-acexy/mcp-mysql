@@ -7,9 +7,14 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,13 +215,24 @@ func TestLocalMySQL(t *testing.T) {
 	expect("single", "SELECT ?", value, value)
 	setup("create payloads", "CREATE TABLE "+a+".payloads (txt MEDIUMTEXT, bin MEDIUMBLOB)")
 	setup("seed payloads", "INSERT INTO "+a+".payloads VALUES (REPEAT('a',600000),REPEAT(0xff,410000))")
-	for _, sql := range []string{"SELECT txt FROM payloads", "SELECT bin FROM payloads"} {
-		var r result
-		raw := call("single", sql, false)
-		if json.Unmarshal([]byte(raw), &r) != nil || !r.Truncated || len(r.Rows) != 0 || len(raw) > p.MaxBytes {
-			t.Fatal("oversized result not truncated")
-		}
+	if load := os.Getenv("MYSQL_TEST_LOAD"); load != "" {
+		t.Run("load", func(t *testing.T) {
+			testLocalLoad(t, cs, pools["single"], load)
+		})
 	}
+	t.Run("oversized", func(t *testing.T) {
+		for _, column := range []string{"txt", "bin", "txt", "bin"} {
+			t.Run(column, func(t *testing.T) {
+				t.Parallel()
+				args := map[string]any{"profile": "single", "revision": 1, "sql": "SELECT " + column + " FROM payloads"}
+				raw := callMCP(t, cs, "sql_execute", args, false)
+				var r result
+				if json.Unmarshal([]byte(raw), &r) != nil || !r.Truncated || len(r.Rows) != 0 || len(raw) > p.MaxBytes {
+					t.Fatal("oversized result not truncated")
+				}
+			})
+		}
+	})
 	expect("single", "SELECT 1", "1")
 	call("both", "CREATE TABLE scratch (id INT PRIMARY KEY, label VARCHAR(160)) ENGINE=InnoDB", false)
 	setup("create trigger", "CREATE TRIGGER "+b+".scratch_insert BEFORE INSERT ON "+b+".scratch FOR EACH ROW SET NEW.id=1")
@@ -241,4 +257,251 @@ func TestLocalMySQL(t *testing.T) {
 		expect("both", stmt, b, a, b)
 	}
 	t.Log("cross-schema foreign key metadata scoped to both databases")
+
+	const firstID = "9223372036854775808"
+	setup("create unsigned ids", "CREATE TABLE "+b+".wide_ids (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB AUTO_INCREMENT="+firstID)
+	var write map[string]string
+	raw := call("both", "INSERT INTO wide_ids VALUES (NULL)", false)
+	if json.Unmarshal([]byte(raw), &write) != nil || write["lastInsertId"] != firstID {
+		t.Fatal("unsigned insert ID lost precision")
+	}
+	expect("both", "SELECT id FROM wide_ids", firstID)
+	t.Log("unsigned insert ID matches stored value")
+
+	var supported int
+	if err := admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.ENGINES WHERE ENGINE='MyISAM' AND SUPPORT IN ('YES','DEFAULT')").Scan(&supported); err != nil {
+		t.Fatal(databaseError("check MyISAM support", err))
+	}
+	if supported == 0 {
+		t.Log("skipping partial write check, MyISAM unavailable")
+	} else {
+		setup("create nontransactional table", "CREATE TABLE "+b+".partial_items (id INT PRIMARY KEY) ENGINE=MyISAM")
+		raw := call("both", "INSERT INTO partial_items VALUES (1),(1),(2)", true)
+		var d diagnostic
+		if json.Unmarshal([]byte(raw), &d) != nil || d.MySQLCode != 1062 || !d.OutcomeUnknown || d.RetryCount != 0 {
+			t.Fatal("partial write must report uncertainty without retry")
+		}
+		expect("both", "SELECT COUNT(*) FROM partial_items", "1")
+		t.Log("partial write confirmed and reported as uncertain")
+	}
+
+	// 只缩短本次测试连接的空闲时限，用连接 ID 区分正常复用与断线后重连。
+	db := pools["single"]
+	db.SetMaxOpenConns(1)
+	connectionID := func() uint64 {
+		t.Helper()
+		var id uint64
+		if err := db.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+			t.Fatal(databaseError("read connection ID", err))
+		}
+		return id
+	}
+	before := connectionID()
+	expect("single", "SELECT 1", "1")
+	if connectionID() != before {
+		t.Fatal("healthy connection was not reused")
+	}
+	if _, err := db.ExecContext(ctx, "SET SESSION wait_timeout=1"); err != nil {
+		t.Fatal(databaseError("set idle timeout", err))
+	}
+	time.Sleep(2 * time.Second)
+	expect("single", "SELECT label FROM items", a)
+	if connectionID() == before {
+		t.Fatal("idle connection did not expire")
+	}
+	t.Log("session reused and query recovered after server idle timeout")
+
+	t.Run("lostWriteReply", func(t *testing.T) {
+		testLostWriteReply(t, cfg.Clone(), both, admin)
+	})
+	t.Run("blockedWrite", func(t *testing.T) {
+		// 在独立事务内锁住测试行，保证写入在等待服务端执行期间超时。
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		tx, err := admin.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(databaseError("begin", err))
+		}
+		defer tx.Rollback()
+		var id int
+		if err := tx.QueryRowContext(ctx, "SELECT id FROM "+b+".items WHERE id=1 FOR UPDATE").Scan(&id); err != nil {
+			t.Fatal(databaseError("lock", err))
+		}
+		target := queryTarget{pool: pools["both"]}
+		p := both
+		p.QueryTimeout = time.Second
+		revision := 1
+		_, err = target.runQuery(ctx, p, statement{SQL: "UPDATE items SET label='pending' WHERE id=1", Revision: &revision})
+		if err == nil {
+			t.Fatal("blocked write unexpectedly succeeded")
+		}
+		d := toolDiagnostic(err)
+		if d.Code != "QUERY_TIMEOUT" || !d.OutcomeUnknown || d.RetryCount != 0 {
+			t.Fatal("unexpected blocked write diagnostic", d)
+		}
+	})
+	t.Run("reload", func(t *testing.T) {
+		testLocalReload(t, reader, port, secret)
+	})
+}
+
+// 持续占用 SQL 调用名额，含 SDK 双端的编码、传输与解码开销。单独运行以便测量进程峰值。
+func testLocalLoad(t *testing.T, cs *mcp.ClientSession, db *profilePool, load string) {
+	query := "SELECT 1"
+	minBytes := 1
+	switch load {
+	case "small":
+	case "large":
+		query, minBytes = "SELECT LEFT(txt, 491520) FROM payloads", 480<<10
+	default:
+		t.Fatal("MYSQL_TEST_LOAD must be small or large")
+	}
+	db.SetMaxOpenConns(4)
+	defer db.SetMaxOpenConns(2)
+	var completed atomic.Int64
+	var workers sync.WaitGroup
+	start := time.Now()
+	until := start.Add(30 * time.Second)
+	for range maxSQLCalls {
+		workers.Go(func() {
+			args := map[string]any{"profile": "single", "revision": 1, "sql": query}
+			for time.Now().Before(until) {
+				out, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "sql_execute", Arguments: args})
+				if err != nil || out.IsError || len(out.Content) == 0 {
+					t.Error("load query failed")
+					return
+				}
+				body := out.Content[0].(*mcp.TextContent).Text
+				if len(body) < minBytes || !strings.HasSuffix(body, `"truncated":false}`) {
+					t.Error("unexpected load result")
+					return
+				}
+				completed.Add(1)
+			}
+		})
+	}
+	var stats runtime.MemStats
+	var peak uint64
+	for time.Now().Before(until) {
+		time.Sleep(100 * time.Millisecond)
+		runtime.ReadMemStats(&stats)
+		peak = max(peak, stats.HeapAlloc)
+	}
+	workers.Wait()
+	t.Logf("%s workers=%d elapsed=%s completed=%d sampledHeapPeak=%d", load, maxSQLCalls, time.Since(start), completed.Load(), peak)
+	if completed.Load() == 0 {
+		t.Fatal("load produced no results")
+	}
+}
+
+// 会话预热后丢弃下一次服务器响应，模拟自动提交已完成、客户端没收到确认。
+type lostReplyConn struct {
+	net.Conn
+	drop *atomic.Bool
+}
+
+func (c lostReplyConn) Read(buf []byte) (int, error) {
+	n, err := c.Conn.Read(buf)
+	if n > 0 && c.drop.Swap(false) {
+		c.Close()
+		return 0, io.EOF
+	}
+	return n, err
+}
+
+func testLostWriteReply(t *testing.T, cfg *mysql.Config, p config.Profile, admin *sql.DB) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	table := p.Database + ".write_log"
+	if _, err := admin.ExecContext(ctx, "CREATE TABLE "+table+" (n INT) ENGINE=InnoDB"); err != nil {
+		t.Fatal(databaseError("create write log", err))
+	}
+	var drop atomic.Bool
+	cfg.DBName, cfg.Collation, cfg.Logger = p.Database, "utf8mb4_unicode_ci", &mysql.NopLogger{}
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return lostReplyConn{conn, &drop}, nil
+	}
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		t.Fatal("invalid test connector")
+	}
+	db := &profilePool{DB: sql.OpenDB(sessionConnector{connector})}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	target := queryTarget{pool: db}
+	if _, err := target.runQuery(ctx, p, statement{SQL: "SELECT 1"}); err != nil {
+		t.Fatal(err)
+	}
+	drop.Store(true)
+	revision := 1
+	_, err = target.runQuery(ctx, p, statement{SQL: "INSERT INTO write_log VALUES (1)", Revision: &revision})
+	if err == nil || drop.Load() {
+		t.Fatal("write reply was not lost")
+	}
+	d := toolDiagnostic(err)
+	if !d.OutcomeUnknown || d.RetryCount != 0 || d.Code != "CONNECTION_LOST" {
+		t.Fatal("unexpected write diagnostic", d)
+	}
+	var count int
+	if err := admin.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil || count != 1 {
+		t.Fatal("expected exactly one committed row")
+	}
+}
+
+func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// YAML 仅使用本轮临时只读账号。旧池只有一个连接，重载时切换到新池。
+	path := filepath.Join(t.TempDir(), "db.yaml")
+	body := "databases:\n  local: {host: 127.0.0.1, port: " + port + ", database: " + p.Database + ", user: " + p.User + ", password: '" + secret + "'}\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.MaxOpen = 1
+	rt := newRuntime(config.Config{Profiles: map[string]config.Profile{"local": p}, YAMLPath: path})
+	defer rt.close()
+	db := rt.dbs["local"]
+	if db == nil {
+		t.Fatal(rt.unavailable("local"))
+	}
+	held, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(databaseError("borrow", err))
+	}
+	defer held.Close()
+	old := rt.revision
+	input := statement{Profile: "local", Revision: &old, SQL: "SELECT label FROM items"}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := rt.execute(ctx, nil, input)
+		done <- err
+	}()
+	for db.Stats().WaitCount == 0 {
+		select {
+		case err := <-done:
+			t.Fatal("query did not queue", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	out, err := rt.reload(ctx)
+	if err != nil || !out.ConnectionVerified || out.Revision != old+1 {
+		t.Fatal("reload failed", err)
+	}
+	if err := <-done; err != configurationChanged {
+		t.Fatal("queued query survived reload", err)
+	}
+	if err := held.PingContext(ctx); err != nil {
+		t.Fatal("borrowed connection interrupted")
+	}
+	input.Revision = &out.Revision
+	res, _, err := rt.execute(ctx, nil, input)
+	if err != nil || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, p.Database) {
+		t.Fatal("new revision could not read expected database", err)
+	}
 }

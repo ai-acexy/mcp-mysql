@@ -6,6 +6,16 @@ import (
 	"testing"
 )
 
+func TestListOrderAndDuplicates(t *testing.T) {
+	items, err := list("z, A, a")
+	if err != nil || len(items) != 3 || items[0] != "z" || items[1] != "A" || items[2] != "a" {
+		t.Fatal(items, err)
+	}
+	if _, err := list("one,two, one "); err == nil {
+		t.Fatal("duplicate accepted")
+	}
+}
+
 func TestEnvironment(t *testing.T) {
 	base := []string{"MCP_MYSQL_PROFILES=prod", "MCP_MYSQL_PROD_DATABASE=orders, users", "MCP_MYSQL_PROD_HOST=db.example", "MCP_MYSQL_PROD_USER=reader", "MCP_MYSQL_PROD_PASSWORD=placeholder"}
 	cfg, err := read(base)

@@ -31,22 +31,22 @@ func sessionError(databaseMatches bool, charset, connectionCharset, version stri
 	return nil
 }
 
-var mysqlHints = map[uint16]string{
-	1040: "server connection limit reached",
-	1205: "check lock waits and transaction duration",
-	1213: "a deadlock occurred, verify the transaction outcome",
-	3024: "check query execution time and server limits",
-	1044: "check account grants for the configured database",
-	1045: "authentication denied; check credentials, allowed client hosts and account TLS requirements",
-	1049: "check the configured database name and case",
-	1054: "check column names and aliases against the authorized schema",
-	1062: "duplicate key; check unique constraints before changing data",
-	1064: "check MySQL syntax and placeholder positions",
-	1142: "check account privileges for this operation",
-	1143: "check column privileges",
-	1227: "insufficient account privileges",
-	1146: "check table names and case in the authorized schema",
-	3159: "server requires secure transport; enable verified MySQL TLS",
+var mysqlProblems = map[uint16]struct{ layer, code, hint string }{
+	1040: {"MYSQL", "MYSQL_CONNECTION_LIMIT", "server connection limit reached"},
+	1205: {"SQL", "LOCK_TIMEOUT", "check lock waits and transaction duration"},
+	1213: {"SQL", "DEADLOCK", "a deadlock occurred, verify the transaction outcome"},
+	3024: {"SQL", "QUERY_TIMEOUT", "check query execution time and server limits"},
+	1044: {"MYSQL", "MYSQL_PERMISSION_DENIED", "check account grants for the configured database"},
+	1045: {"MYSQL", "MYSQL_AUTH_FAILED", "authentication denied; check credentials, allowed client hosts and account TLS requirements"},
+	1049: {"MYSQL", "MYSQL_DATABASE_NOT_FOUND", "check the configured database name and case"},
+	1054: {"MYSQL", "MYSQL_ERROR", "check column names and aliases against the authorized schema"},
+	1062: {"MYSQL", "MYSQL_ERROR", "duplicate key; check unique constraints before changing data"},
+	1064: {"SQL", "SQL_SYNTAX_ERROR", "check MySQL syntax and placeholder positions"},
+	1142: {"MYSQL", "MYSQL_PERMISSION_DENIED", "check account privileges for this operation"},
+	1143: {"MYSQL", "MYSQL_PERMISSION_DENIED", "check column privileges"},
+	1227: {"MYSQL", "MYSQL_PERMISSION_DENIED", "insufficient account privileges"},
+	1146: {"MYSQL", "MYSQL_ERROR", "check table names and case in the authorized schema"},
+	3159: {"MYSQL", "MYSQL_TLS_FAILED", "server requires secure transport; enable verified MySQL TLS"},
 }
 
 // 只缓存和传输经过筛选的字段，禁止透传驱动、代理响应、地址或文件路径。
@@ -116,32 +116,11 @@ func poolError(err error) *diagnostic {
 }
 
 func mysqlProblem(e *mysql.MySQLError) *diagnostic {
-	code, layer := "MYSQL_ERROR", "MYSQL"
-	switch e.Number {
-	case 1040:
-		code = "MYSQL_CONNECTION_LIMIT"
-	case 1205:
-		layer, code = "SQL", "LOCK_TIMEOUT"
-	case 1213:
-		layer, code = "SQL", "DEADLOCK"
-	case 1045:
-		code = "MYSQL_AUTH_FAILED"
-	case 1044, 1142, 1143, 1227:
-		code = "MYSQL_PERMISSION_DENIED"
-	case 1049:
-		code = "MYSQL_DATABASE_NOT_FOUND"
-	case 3159:
-		code = "MYSQL_TLS_FAILED"
-	case 1064:
-		layer, code = "SQL", "SQL_SYNTAX_ERROR"
-	case 3024:
-		layer, code = "SQL", "QUERY_TIMEOUT"
+	info, ok := mysqlProblems[e.Number]
+	if !ok {
+		info.layer, info.code, info.hint = "MYSQL", "MYSQL_ERROR", "Check the MySQL error number and server logs"
 	}
-	hint := mysqlHints[e.Number]
-	if hint == "" {
-		hint = "Check the MySQL error number and server logs"
-	}
-	d := problem(layer, code, fmt.Sprintf("MySQL error %d.", e.Number), hint+".")
+	d := problem(info.layer, info.code, fmt.Sprintf("MySQL error %d.", e.Number), info.hint+".")
 	d.MySQLCode = e.Number
 	if state := string(e.SQLState[:]); strings.Trim(state, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == "" {
 		d.SQLState = state
@@ -163,7 +142,16 @@ func connectionFailure(err error) bool {
 	if !errors.As(err, &d) {
 		return errors.Is(err, driver.ErrBadConn)
 	}
-	return d.connectFailed || d.Layer == "TRANSPORT" || d.Layer == "SSH" || d.Layer == "PROXY" || d.Code == "MYSQL_CONNECTION_FAILED" || d.Code == "MYSQL_AUTH_FAILED" || d.Code == "MYSQL_TLS_FAILED" || d.Code == "MYSQL_DATABASE_NOT_FOUND"
+	switch d.Layer {
+	case "TRANSPORT", "SSH", "PROXY":
+		return true
+	case "MYSQL":
+		switch d.Code {
+		case "MYSQL_CONNECTION_FAILED", "MYSQL_AUTH_FAILED", "MYSQL_TLS_FAILED", "MYSQL_DATABASE_NOT_FOUND":
+			return true
+		}
+	}
+	return d.connectFailed
 }
 
 func databaseError(stage string, err error) (d *diagnostic) {

@@ -1,4 +1,4 @@
-name: GitHub Release
+name: npm and GitHub Release
 on:
   push:
     tags: ['v*']
@@ -7,33 +7,95 @@ permissions:
 concurrency:
   group: github-release
   cancel-in-progress: false
+
 jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require a new protected version tag on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREATED: ${{ github.event.created }}
+        run: |
+          test "$GITHUB_REPOSITORY" = ai-acexy/mcp-mysql
+          test "$CREATED" = true && test "$GITHUB_REF_PROTECTED" = true || {
+            echo "::error::A new protected tag is required"; exit 1;
+          }
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+            echo "::error::Expected a stable vX.Y.Z tag"; exit 1;
+          }
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check version and release notes
+        run: |
+          test "v$(node -p 'require("./npm/package.json").version')" = "$GITHUB_REF_NAME"
+          test -s ".github/releases/$GITHUB_REF_NAME.md"
+
   checks:
+    needs: guard
     uses: ./.github/workflows/package-check.yml
-  release:
+
+  publish:
     needs: checks
+    runs-on: ubuntu-24.04
+    environment: npm-production
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-${{ github.sha }}
+          path: dist
+          digest-mismatch: error
+      - name: Publish verified archives with npm trusted publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          unset GH_TOKEN
+          node scripts/publish-release.mjs
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify the public launcher and native package
+        working-directory: ${{ runner.temp }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for spec in "$version" latest; do
+            test "$(npx --yes --ignore-scripts --registry=https://registry.npmjs.org/ "@acexy/mysql-mcp@$spec" --version)" = "mysql-mcp $version"
+          done
+
+  release:
+    needs: verify
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Verify tag and platform versions
-        run: |
-          node <<'NODE'
-          const assert = require('node:assert/strict');
-          const {version, optionalDependencies} = require('./npm/package.json');
-          assert.match(version, /^\d+\.\d+\.\d+$/);
-          assert.equal(process.env.GITHUB_REF_NAME, 'v' + version);
-          assert.equal(Object.keys(optionalDependencies).length, 5);
-          for (const pinned of Object.values(optionalDependencies)) assert.equal(pinned, version);
-          NODE
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes=".github/releases/$GITHUB_REF_NAME.md"
-          test -s "$notes" || { echo "::error::Missing release notes for $GITHUB_REF_NAME"; exit 1; }
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "MySQL MCP $GITHUB_REF_NAME" --notes-file "$notes"
+            --title "MySQL MCP $GITHUB_REF_NAME" --notes-file ".github/releases/$GITHUB_REF_NAME.md"

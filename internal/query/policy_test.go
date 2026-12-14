@@ -2,6 +2,19 @@ package query
 
 import "testing"
 
+func TestStreamingPreflight(t *testing.T) {
+	for _, sql := range []string{"SELECT 1 for /* x */ UpDate", "SELECT 1 LOCK\nIN SHARE MODE", "SELECT sleep /* x */ (1)", "SELECT @v", "SELECT 1 INTO OUTFILE 'x'", "/* only */;"} {
+		if preflight(sql, "") == nil {
+			t.Errorf("accepted %q", sql)
+		}
+	}
+	for _, sql := range []string{"SELECT 'for update', 'load_file('", "SELECT (1) /* ok */;", "SELECT 1 AS `references`"} {
+		if err := preflight(sql, ""); err != nil {
+			t.Error(sql, err)
+		}
+	}
+}
+
 func TestCheck(t *testing.T) {
 	valid := []string{
 		"SELECT '甲;乙'; # trailing",

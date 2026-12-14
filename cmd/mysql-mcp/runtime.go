@@ -25,6 +25,8 @@ type databaseRuntime struct {
 	dbs        map[string]*profilePool
 	poolErrors map[string]*diagnostic
 	revision   int
+	active     context.Context
+	expire     context.CancelFunc
 }
 
 func newRuntime(spec config.Config) *databaseRuntime {
@@ -33,6 +35,7 @@ func newRuntime(spec config.Config) *databaseRuntime {
 	rand.Read(seed[:])
 	initial := int(binary.BigEndian.Uint64(seed[:])>>12) + 1
 	rt := &databaseRuntime{spec: spec, dbs: map[string]*profilePool{}, poolErrors: map[string]*diagnostic{}, revision: initial}
+	rt.active, rt.expire = context.WithCancel(context.Background())
 	for name, p := range spec.Profiles {
 		// 可见范围以配置为准，单个连接池失败不能阻止注册和后续重载。
 		if db, err := pool(p); err == nil {
@@ -57,10 +60,12 @@ func (rt *databaseRuntime) close() {
 	rt.mu.Lock()
 	old := rt.dbs
 	rt.dbs = nil
+	if rt.expire != nil {
+		rt.expire()
+	}
 	rt.mu.Unlock()
 	defer rt.cleanup.Wait()
 	for _, db := range old {
-		db.users.Wait()
 		db.Close()
 	}
 }
@@ -85,19 +90,22 @@ type profileList struct {
 func (rt *databaseRuntime) list(ctx context.Context) profileList {
 	rt.mu.RLock()
 	snapshot := databaseRuntime{spec: rt.spec, dbs: rt.dbs, poolErrors: rt.poolErrors, revision: rt.revision}
-	for _, db := range snapshot.dbs {
-		db.users.Add(1)
-		defer db.users.Done()
-	}
 	rt.mu.RUnlock()
 	return snapshot.probeProfiles(ctx, false)
 }
 
 var errProbeTimeout = errors.New("profile probe timeout")
+var errListTimeout = errors.New("profile list timeout")
+var probePending = problem("POOL", "PROBE_TIMEOUT", "The list deadline expired. Health is unknown.", "Check again later or verify the profile directly.")
 
 // 只探测已经按 HTTP 范围和权限筛选的连接。每个池单独计时，按别名稳定返回。
 func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profileList {
 	spec := rt.spec
+	if !force {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, 3*time.Second, errListTimeout)
+		defer cancel()
+	}
 
 	out := profileList{Revision: rt.revision, ReloadSupported: spec.YAMLPath != "", Profiles: make([]profileInfo, len(spec.Profiles))}
 	var probes sync.WaitGroup
@@ -118,6 +126,9 @@ func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profil
 			probeCtx, cancel := context.WithTimeoutCause(ctx, timeout, errProbeTimeout)
 			defer cancel()
 			info.Failure = db.probe(probeCtx, force)
+			if info.Failure != nil && context.Cause(probeCtx) == errListTimeout {
+				info.Failure = probePending
+			}
 			info.Available = info.Failure == nil
 			if info.Failure == poolBusy || info.Failure == healthChanged || ctx.Err() != nil && info.Failure != nil {
 				info.Status = "unknown"
@@ -203,7 +214,7 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 			break
 		}
 	}
-	// 原子切换后新请求直接使用新配置。旧请求持有原池引用，在锁外等待其完成。
+	// 原子切换后新请求直接使用新配置。等待连接的请求失效，已进入执行阶段的专用连接仍可完成。
 	rt.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		rt.mu.Unlock()
@@ -217,10 +228,14 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 	}
 	rt.spec, rt.dbs = spec, next
 	rt.revision, rt.poolErrors = candidate.revision, candidate.poolErrors
+	if rt.expire != nil {
+		rt.expire()
+	}
+	rt.active, rt.expire = context.WithCancel(context.Background())
 
 	created = nil
 	rt.mu.Unlock()
-	// 每批只保留被替换的池，切换后不再有新引用进入。
+	// DB.Close 阻止新借用，已借出的连接由 database/sql 在归还时回收。
 	var retired []*profilePool
 	for name, db := range old {
 		if next[name] != db {
@@ -232,7 +247,6 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 		rt.cleanup.Go(func() {
 			defer rt.retiring.Add(-1)
 			for _, db := range retired {
-				db.users.Wait()
 				db.Close()
 			}
 		})
@@ -250,7 +264,7 @@ func (rt *databaseRuntime) execute(ctx context.Context, _ *mcp.CallToolRequest, 
 	}
 	if input.Revision != nil && *input.Revision != rt.revision {
 		rt.mu.RUnlock()
-		return nil, nil, problem("CONFIG", "CONFIGURATION_CHANGED", "Profile configuration changed.", "Call list_database_profiles and confirm the target before executing SQL.")
+		return nil, nil, configurationChanged
 	}
 	db := rt.dbs[input.Profile]
 	if db == nil {
@@ -258,14 +272,14 @@ func (rt *databaseRuntime) execute(ctx context.Context, _ *mcp.CallToolRequest, 
 		rt.mu.RUnlock()
 		return nil, nil, err
 	}
-	db.users.Add(1)
+	target := queryTarget{pool: db, active: rt.active}
 	rt.mu.RUnlock()
-	defer db.users.Done()
-	return execute(ctx, db, p, input)
+	return target.execute(ctx, p, input)
 }
 
 func newServer(rt *databaseRuntime) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "mysql-mcp", Version: version}, nil)
+	s.AddReceivingMiddleware(limitToolCalls)
 	mcp.AddTool(s, &mcp.Tool{Name: "list_database_profiles", Description: "Check authorized profiles, databases, permissions and revision on first use, after connection errors or CONFIGURATION_CHANGED, or when asked for status. Reuse the list between queries. Status may be cached for 30 seconds. Ping checks connectivity only. Unknown status is inconclusive. Check error.layer, code and hint.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, profileList, error) {
 		out := rt.list(ctx)
 		if err := ctx.Err(); err != nil {
