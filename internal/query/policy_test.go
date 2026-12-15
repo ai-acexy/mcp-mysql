@@ -3,7 +3,7 @@ package query
 import "testing"
 
 func TestStreamingPreflight(t *testing.T) {
-	for _, sql := range []string{"SELECT 1 for /* x */ UpDate", "SELECT 1 LOCK\nIN SHARE MODE", "SELECT sleep /* x */ (1)", "SELECT @v", "SELECT 1 INTO OUTFILE 'x'", "/* only */;"} {
+	for _, sql := range []string{"SELECT 1 for /* x */ UpDate", "SELECT 1 LOCK\nIN SHARE MODE", "SELECT @v", "SELECT 1 INTO OUTFILE 'x'", "/* only */;"} {
 		if preflight(sql, "") == nil {
 			t.Errorf("accepted %q", sql)
 		}
@@ -30,6 +30,7 @@ func TestCheck(t *testing.T) {
 		}
 	}
 	invalid := []string{"", "SELECT 1; SELECT 2", "DELIMITER //", "SELECT 1 \\G", "SELECT 'x", "EXPLAIN ANALYZE SELECT 1", "DELETE FROM t",
+		"SELECT sleep /* x */ (1)", "SELECT get_lock('a', 1)", "SELECT release_lock('a')", "SELECT release_all_locks()", "SELECT load_file('x')", "SELECT benchmark(1, 1)",
 		"SELECT 1 FOR UPDATE", "WITH a AS (SELECT 1) UPDATE t SET x=2"}
 	for _, sql := range invalid {
 		if err := Check(sql, ""); err == nil {

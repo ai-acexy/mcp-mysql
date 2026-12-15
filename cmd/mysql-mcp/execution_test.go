@@ -188,8 +188,38 @@ type writeSession struct {
 	err    error
 }
 
-func (s *writeSession) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+func (s *writeSession) ExecContext(_ context.Context, sql string, _ []driver.NamedValue) (driver.Result, error) {
+	s.calls = append(s.calls, sql)
 	return s.result, s.err
+}
+
+func TestCreateTableExecution(t *testing.T) {
+	s := &writeSession{}
+	db := sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})
+	defer db.Close()
+	gate := queryTarget{pool: &profilePool{DB: db}}
+	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{DDL: true}, QueryTimeout: time.Second, MaxBytes: 256}
+	revision := 1
+	const create = "CREATE TABLE d.items(id BIGINT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB AUTO_INCREMENT=100000000"
+	run := func(sql string) error {
+		_, err := gate.runQuery(t.Context(), p, statement{SQL: sql, Revision: &revision})
+		return err
+	}
+	if err := run(create); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(create + " CONNECTION='private_value'"); err == nil {
+		t.Fatal("unsupported option accepted")
+	} else if d := toolDiagnostic(err); d.Layer != "SQL" || d.Code != "SQL_UNSUPPORTED" || !strings.Contains(d.Hint, "option #3") || strings.Contains(d.Hint, "private_value") {
+		t.Fatal(d)
+	}
+	if err := run(strings.Replace(create, "d.items", "outside.items", 1)); err == nil || toolDiagnostic(err).Code != "PERMISSION_DENIED" {
+		t.Fatal(err)
+	}
+	// 除会话核验外，只有获准的建表原文能到达驱动。
+	if len(s.calls) != 2 || !strings.HasPrefix(s.calls[0], "SELECT @@SESSION.") || s.calls[1] != create {
+		t.Fatalf("unexpected database calls %v", s.calls)
+	}
 }
 
 func TestMutationResult(t *testing.T) {

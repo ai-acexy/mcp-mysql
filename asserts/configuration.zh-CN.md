@@ -178,8 +178,23 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 | `INSERT … SELECT` | INSERT + SELECT |
 | `INSERT … ON DUPLICATE KEY UPDATE` | INSERT + UPDATE |
 | `REPLACE` | INSERT + DELETE |
-| `CREATE TABLE`, `CREATE INDEX`, `DROP INDEX`, `ALTER TABLE … ADD COLUMN` | DDL |
+| 创建普通表、添加列、重命名列、设置或删除默认值、变更检查约束 | DDL |
+| 创建、删除或重命名索引，包括 `ALTER TABLE … ADD INDEX` 和 `ADD UNIQUE KEY` | DDL |
+| 设置 `AUTO_INCREMENT`、`ROW_FORMAT`、`COMMENT`、默认字符集等普通表选项 | DDL |
 | `DROP TABLE`, `TRUNCATE TABLE`, `ALTER TABLE … DROP COLUMN` | DDL + DELETE |
+| `ALTER TABLE` 中的 `MODIFY COLUMN`、`CHANGE COLUMN`、`CONVERT TO CHARACTER SET` 或 `ENGINE` | DDL + DELETE |
+
+MCP 会逐项检查复合 `ALTER TABLE` 的每个子句。重新定义列和转换数据可能改变已有值，即使某次变更能保留数据，也需要 DELETE 权限。仅修改列名时可使用 `RENAME COLUMN`。
+
+以下两条语句都需要 DDL 权限和当前版本号，请分别提交。
+
+```sql
+CREATE TABLE items (id BIGINT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(100))
+  ENGINE=InnoDB AUTO_INCREMENT=100000000 ROW_FORMAT=DYNAMIC;
+ALTER TABLE items ADD INDEX idx_label (label);
+```
+
+显式指定的存储引擎限 InnoDB、MyISAM、MEMORY、CSV 和 ARCHIVE。外部连接、目录选项、外键定义、分区操作、临时表和基于其他表建表仍受限制。MCP 无法确认授权范围时会拒绝执行，可查看返回的 `hint` 定位受限操作或选项。
 
 **授权边界**：MCP 在本地解析单条 SQL，校验直接引用的数据库、操作权限和参数数量。授权库中的表和视图均可访问，不逐表查询元数据。视图可能按定义者权限读取其他库。触发器、外键级联和存储引擎行为由 MySQL 控制。请使用最小权限账号并审查对象定义。每条物理连接首次执行时检查会话并确保开启自动提交。写入结果不明时禁止自动重试，非事务表可能部分生效，重复键等服务端错误也可能附带 `outcomeUnknown: true`。
 

@@ -178,8 +178,23 @@ Disable all five to hide a profile. At least one profile must remain enabled. Co
 | `INSERT … SELECT` | INSERT + SELECT |
 | `INSERT … ON DUPLICATE KEY UPDATE` | INSERT + UPDATE |
 | `REPLACE` | INSERT + DELETE |
-| `CREATE TABLE`, `CREATE INDEX`, `DROP INDEX`, `ALTER TABLE … ADD COLUMN` | DDL |
+| Create an ordinary table, add a column, rename a column, set or drop a default, change a check constraint | DDL |
+| Create, drop or rename an index, including `ALTER TABLE … ADD INDEX` and `ADD UNIQUE KEY` | DDL |
+| Set ordinary table options such as `AUTO_INCREMENT`, `ROW_FORMAT`, `COMMENT` or the default character set | DDL |
 | `DROP TABLE`, `TRUNCATE TABLE`, `ALTER TABLE … DROP COLUMN` | DDL + DELETE |
+| `ALTER TABLE` with `MODIFY COLUMN`, `CHANGE COLUMN`, `CONVERT TO CHARACTER SET` or `ENGINE` | DDL + DELETE |
+
+MCP checks every clause of a combined `ALTER TABLE`. Column redefinition and data conversion can change existing values, so they require DELETE even when a particular change would preserve the data. Use `RENAME COLUMN` for a name-only change.
+
+For example, each of these statements requires DDL and the current revision. Submit them separately.
+
+```sql
+CREATE TABLE items (id BIGINT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(100))
+  ENGINE=InnoDB AUTO_INCREMENT=100000000 ROW_FORMAT=DYNAMIC;
+ALTER TABLE items ADD INDEX idx_label (label);
+```
+
+Explicit engine choices are limited to InnoDB, MyISAM, MEMORY, CSV and ARCHIVE. External connections, directory options, foreign key definitions, partition operations, temporary tables and table creation from other tables remain restricted. MCP rejects statements when it cannot establish the required permissions. Check the returned `hint` for the affected operation or option.
 
 **Access scope** — MCP checks direct database references, operation permissions and parameter counts locally. Tables and views in allowed databases are eligible without per-table metadata queries. Definer views may read other databases. MySQL handles triggers, cascading foreign keys and storage engine behavior. Review object definitions and use least-privilege accounts. Each physical connection checks its session and enables autocommit if needed before its first statement. Nontransactional writes can partially succeed. Never automatically retry an uncertain write.
 
