@@ -96,11 +96,7 @@ func preflight(sql, modes string) error {
 			continue
 		}
 		if c == '(' {
-			if strings.EqualFold(prev, "GET_LOCK") || strings.EqualFold(prev, "RELEASE_LOCK") ||
-				strings.EqualFold(prev, "RELEASE_ALL_LOCKS") || strings.EqualFold(prev, "LOAD_FILE") ||
-				strings.EqualFold(prev, "SLEEP") || strings.EqualFold(prev, "BENCHMARK") {
-				return errors.New("disallowed function")
-			}
+			// 表名、索引名后也可以跟括号。只在 AST 中判断函数调用。
 			prev = "("
 			depth++
 			i++

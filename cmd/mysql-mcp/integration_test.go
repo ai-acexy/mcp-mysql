@@ -97,7 +97,9 @@ func TestLocalMySQL(t *testing.T) {
 	both.Allow = config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}
 	reader := both
 	reader.User, reader.PasswordEnv, reader.Database = id, "MYSQL_TEST_READER_SECRET", a
-	profiles := map[string]config.Profile{"single": p, "both": both, "reader": reader}
+	ddl := p
+	ddl.Allow = config.Permissions{DDL: true}
+	profiles := map[string]config.Profile{"single": p, "both": both, "reader": reader, "ddl": ddl}
 	pools := map[string]*profilePool{}
 	for name, profile := range profiles {
 		db, err := pool(profile)
@@ -211,6 +213,39 @@ func TestLocalMySQL(t *testing.T) {
 		}
 	}
 	t.Log("default database, JOIN, isolation, read-only and reader checks passed")
+	// 同一个宽权限账号，DDL 配置只允许修改第一个库，且没有删除权限。
+	call("ddl", `CREATE TABLE profiles (
+		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+		label VARCHAR(64) COMMENT '甲;乙', rating TINYINT UNSIGNED NOT NULL DEFAULT 0,
+		CONSTRAINT valid_rating CHECK (rating <= 100),
+		CONSTRAINT valid_label CHECK (label IS NULL OR CHAR_LENGTH(TRIM(label)) > 0)
+	) ENGINE=InnoDB AUTO_INCREMENT=100000000 ROW_FORMAT=DYNAMIC STATS_AUTO_RECALC=1 STATS_SAMPLE_PAGES=5 COMMENT='配置'`, false)
+	call("both", "INSERT INTO "+a+".profiles (label) VALUES (?)", false, "sample")
+	expect("single", "SELECT id FROM profiles", "100000000")
+	call("ddl", "CREATE INDEX idx_label ON profiles (label)", false)
+	call("ddl", "ALTER TABLE profiles ADD INDEX idx_rating (rating), RENAME INDEX idx_label TO idx_name", false)
+	call("ddl", "ALTER TABLE profiles ALTER COLUMN rating SET DEFAULT 1, AUTO_INCREMENT=200000000", false)
+	call("both", "INSERT INTO "+a+".profiles (label) VALUES (?)", false, "next")
+	expect("single", "SELECT rating FROM profiles WHERE id=200000000", "1")
+	expect("single", "SHOW COLUMNS FROM profiles WHERE Field='label'", "label")
+	expect("single", "SELECT REGEXP_REPLACE('a12', '[0-9]+', 'b')", "ab")
+	expect("single", "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='profiles' AND INDEX_NAME IN ('idx_name','idx_rating')", "2")
+	for _, stmt := range []string{
+		"CREATE TABLE " + b + ".blocked (id INT PRIMARY KEY) ROW_FORMAT=DYNAMIC",
+		"ALTER TABLE " + b + ".items ADD INDEX idx_blocked (label)",
+		"ALTER TABLE profiles MODIFY label VARCHAR(10)",
+		"ALTER TABLE profiles ADD COLUMN blocked INT, DROP COLUMN label",
+	} {
+		if msg := call("ddl", stmt, true); !strings.Contains(msg, "PERMISSION_DENIED") {
+			t.Fatal("expected DDL permission denial", msg)
+		}
+	}
+	expect("both", "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME='blocked'", "0", b)
+	expect("both", "SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND INDEX_NAME='idx_blocked'", "0", b)
+	expect("single", "SELECT label FROM profiles WHERE id=100000000", "sample")
+	call("both", "ALTER TABLE "+a+".profiles MODIFY label VARCHAR(100)", false)
+	t.Log("scoped DDL, index equivalence, auto-increment values and compound denials passed")
 	value := "中文 O'Reilly; -- ? \\ 💡"
 	expect("single", "SELECT ?", value, value)
 	setup("create payloads", "CREATE TABLE "+a+".payloads (txt MEDIUMTEXT, bin MEDIUMBLOB)")
@@ -259,7 +294,7 @@ func TestLocalMySQL(t *testing.T) {
 	t.Log("cross-schema foreign key metadata scoped to both databases")
 
 	const firstID = "9223372036854775808"
-	setup("create unsigned ids", "CREATE TABLE "+b+".wide_ids (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB AUTO_INCREMENT="+firstID)
+	call("both", "CREATE TABLE "+b+".wide_ids (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB AUTO_INCREMENT="+firstID, false)
 	var write map[string]string
 	raw := call("both", "INSERT INTO wide_ids VALUES (NULL)", false)
 	if json.Unmarshal([]byte(raw), &write) != nil || write["lastInsertId"] != firstID {
