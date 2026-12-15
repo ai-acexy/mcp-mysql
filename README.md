@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="asserts/mysql-mcp-binary.png" width="120" alt="An AI robot and the MySQL dolphin exchanging 01010101">
+  <img src="https://raw.githubusercontent.com/ai-acexy/mcp-mysql/main/asserts/mysql-mcp-smile-v2.png" width="160" alt="MySQL MCP logo, a chat bubble with two square eyes and a dolphin forming a smile">
 </p>
 
 <h1 align="center">MySQL MCP Server</h1>

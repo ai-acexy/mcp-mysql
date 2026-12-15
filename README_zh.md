@@ -1,6 +1,14 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ai-acexy/mcp-mysql/main/asserts/mysql-mcp-smile-v2.png" width="160" alt="MySQL MCP 标志，两个方形眼睛和一只弯成微笑的海豚组成对话框里的笑脸">
+</p>
+
 <h1 align="center">MySQL MCP Server</h1>
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+
+[![npm 版本](https://img.shields.io/npm/v/@acexy/mysql-mcp.svg)](https://www.npmjs.com/package/@acexy/mysql-mcp)
+[![打包检查](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml/badge.svg?branch=main)](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml)
+[![M8ven 评分](https://m8ven.ai/badge/mcp/ai-acexy-mcp-mysql-e2qpte?v=3467ac14e629787187377f05aaaaf06f)](https://m8ven.ai/mcp/ai-acexy-mcp-mysql-e2qpte?s=readme)
 
 **一个 MCP 服务连接多个 MySQL 实例，按环境控制可访问的数据库和 SQL 权限。**
 
