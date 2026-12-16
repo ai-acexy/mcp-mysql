@@ -2,115 +2,141 @@ package query
 
 import (
 	"fmt"
-	"strings"
 
-	"github.com/pingcap/tidb/pkg/parser/ast"
+	ast "vitess.io/vitess/go/vt/sqlparser"
 )
 
-// 同一条 DDL 的所有子操作共用权限要求。库名、表达式和参数由后续遍历统一校验。
-type ddlPolicy struct {
-	needsDelete bool
-	warnings    []error
-}
-
-func (d *ddlPolicy) check(stmt ast.DDLNode) error {
+// Require extra permissions only for changes that affect scope or operations. MySQL validates types, lengths and values.
+func (a *authorization) ddl(stmt ast.DDLStatement) error {
+	if !stmt.IsFullyParsed() || stmt.IsTemporary() {
+		return unsupported("MCP requires a fully parsed, non-temporary table operation.")
+	}
 	switch n := stmt.(type) {
-	case *ast.CreateTableStmt:
-		if n.TemporaryKeyword != ast.TemporaryNone || n.ReferTable != nil || n.Select != nil || n.Partition != nil {
-			return unsupported("MCP supports ordinary CREATE TABLE without TEMPORARY, LIKE, SELECT or partitioning.")
+	case *ast.CreateTable:
+		if n.OptLike != nil {
+			a.need.Select = true
 		}
-		return d.tableOptions(n.Options, false)
-	case *ast.AlterTableStmt:
-		if len(n.Specs) == 0 {
-			return unsupported("Supply an ALTER TABLE operation.")
+		if n.Select != nil {
+			a.need.Select = true
+			a.need.Insert = true
+			a.need.Delete = n.IgnoreOrReplace == ast.ReplaceType
 		}
-		for i, spec := range n.Specs {
-			switch spec.Tp {
-			case ast.AlterTableAddColumns, ast.AlterTableAddConstraint, ast.AlterTableAlterColumn,
-				ast.AlterTableRenameColumn, ast.AlterTableRenameIndex, ast.AlterTableIndexInvisible,
-				ast.AlterTableDropIndex, ast.AlterTableDropPrimaryKey, ast.AlterTableAlterCheck,
-				ast.AlterTableDropCheck, ast.AlterTableAlgorithm, ast.AlterTableLock:
-			case ast.AlterTableDropColumn, ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
-				// 不额外查询原列定义，按可能缩窄类型或移除数据处理。
-				d.needsDelete = true
-			case ast.AlterTableOption:
-				if err := d.tableOptions(spec.Options, true); err != nil {
+		if n.TableSpec != nil {
+			return a.tableOptions(n.TableSpec.Options, false)
+		}
+	case *ast.AlterTable:
+		if n.PartitionSpec != nil || n.PartitionOption != nil || len(n.AlterOptions) == 0 {
+			return unsupported("Unsupported ALTER TABLE partition or operation.")
+		}
+		for i, opt := range n.AlterOptions {
+			switch x := opt.(type) {
+			case *ast.AddColumns, *ast.AddConstraintDefinition, *ast.AddIndexDefinition, *ast.AlterColumn, *ast.AlterCheck, *ast.AlterIndex, *ast.DropKey, *ast.RenameColumn, *ast.RenameIndex, ast.AlgorithmValue, *ast.LockOption:
+			case *ast.DropColumn, *ast.ModifyColumn, *ast.ChangeColumn, *ast.AlterCharset:
+				a.need.Delete = true
+			case ast.TableOptions:
+				if err := a.tableOptions(x, true); err != nil {
 					return err
 				}
 			default:
 				return unsupported(fmt.Sprintf("MCP does not support ALTER TABLE operation #%d.", i+1))
 			}
 		}
-	case *ast.DropTableStmt:
-		if n.IsView || n.TemporaryKeyword != ast.TemporaryNone {
-			return unsupported("MCP only supports dropping ordinary tables.")
+	case *ast.DropTable, *ast.TruncateTable:
+		a.need.Delete = true
+	case *ast.RenameTable:
+		// Vitess skips TablePairs. Check both sides of every rename.
+		for _, pair := range n.TablePairs {
+			if err := a.schema(pair.FromTable.Qualifier.String()); err != nil {
+				return err
+			}
+			if err := a.schema(pair.ToTable.Qualifier.String()); err != nil {
+				return err
+			}
 		}
-		d.needsDelete = true
-	case *ast.TruncateTableStmt:
-		d.needsDelete = true
-	case *ast.CreateIndexStmt:
-		if n.KeyType == ast.IndexKeyTypeVector || n.KeyType == ast.IndexKeyTypeColumnar {
-			return unsupported("MCP does not support this index type.")
-		}
-	case *ast.DropIndexStmt:
 	default:
 		return unsupported("MCP does not support this DDL statement.")
 	}
 	return nil
 }
 
-func (d *ddlPolicy) tableOptions(options []*ast.TableOption, alter bool) error {
+func localEngine(name string) bool {
+	switch systemName(name) {
+	case "INNODB", "MYISAM", "MEMORY", "CSV", "ARCHIVE":
+		return true
+	}
+	return false
+}
+
+func (a *authorization) tableOptions(options ast.TableOptions, alter bool) error {
 	for i, opt := range options {
-		switch opt.Tp {
-		case ast.TableOptionComment, ast.TableOptionCollate, ast.TableOptionRowFormat,
-			ast.TableOptionAvgRowLength, ast.TableOptionMinRows, ast.TableOptionMaxRows,
-			ast.TableOptionCheckSum, ast.TableOptionKeyBlockSize, ast.TableOptionCompression,
-			ast.TableOptionDelayKeyWrite, ast.TableOptionPackKeys, ast.TableOptionStatsPersistent:
-			// 仅作用于当前表的普通属性，保留原值交给 MySQL 判断。
-		case ast.TableOptionEngine:
-			switch systemName(opt.StrValue) {
-			case "INNODB", "MYISAM", "MEMORY", "CSV", "ARCHIVE":
-			default:
+		name := systemName(opt.Name)
+		switch name {
+		case "AUTO_INCREMENT", "AVG_ROW_LENGTH", "CHARSET", "COLLATE", "CHECKSUM", "COMMENT", "COMPRESSION",
+			"DELAY_KEY_WRITE", "KEY_BLOCK_SIZE", "MAX_ROWS", "MIN_ROWS", "PACK_KEYS", "ROW_FORMAT",
+			"STATS_AUTO_RECALC", "STATS_PERSISTENT", "STATS_SAMPLE_PAGES", "AUTOEXTEND_SIZE", "ENCRYPTION":
+		case "ENGINE":
+			if !localEngine(opt.String) {
 				return unsupported("MCP requires a supported local storage engine in ENGINE.")
 			}
 			if alter {
-				d.needsDelete = true
+				a.need.Delete = true
 			}
-		case ast.TableOptionCharset:
-			if opt.UintValue == ast.TableOptionCharsetWithConvertTo {
-				d.needsDelete = true
-			}
-		case ast.TableOptionAutoIncrement:
-			// TiDB 的 FORCE 扩展与普通自增起始值共用同一节点。
-			if opt.BoolValue {
-				return unsupported("MCP does not support FORCE AUTO_INCREMENT.")
-			}
-		case ast.TableOptionStatsAutoRecalc:
-			d.consumeStatsWarning("STATS_AUTO_RECALC")
-		case ast.TableOptionStatsSamplePages:
-			d.consumeStatsWarning("STATS_SAMPLE_PAGES")
 		default:
-			statement := "CREATE TABLE"
+			op := "CREATE TABLE"
 			if alter {
-				statement = "ALTER TABLE"
+				op = "ALTER TABLE"
 			}
-			name := map[ast.TableOptionType]string{
-				ast.TableOptionConnection: "CONNECTION", ast.TableOptionTablespace: "TABLESPACE",
-				ast.TableOptionDataDirectory: "DATA DIRECTORY", ast.TableOptionIndexDirectory: "INDEX DIRECTORY",
-				ast.TableOptionUnion: "UNION", ast.TableOptionPassword: "PASSWORD",
-			}[opt.Tp]
-			if name != "" {
+			// Keep user-supplied option names and values out of diagnostics.
+			switch name {
+			case "CONNECTION", "TABLESPACE", "DATA DIRECTORY", "INDEX DIRECTORY", "UNION", "PASSWORD":
 				name = " (" + name + ")"
+			default:
+				name = ""
 			}
-			return unsupported(fmt.Sprintf("MCP does not support %s option #%d%s.", statement, i+1, name))
+			return unsupported(fmt.Sprintf("MCP does not support %s option #%d%s.", op, i+1, name))
 		}
 	}
 	return nil
 }
 
-// 这些告警没有独立错误码。仅按对应节点逐条核对解析器的固定后缀，不能匹配含有 SQL 原文的前缀。
-func (d *ddlPolicy) consumeStatsWarning(option string) {
-	if len(d.warnings) != 0 && strings.HasSuffix(d.warnings[0].Error(), `"The `+option+" is parsed but ignored by all storage engines. ") {
-		d.warnings = d.warnings[1:]
+// Vitess skips column options and index expressions during the default walk.
+func (a *authorization) ddlNode(node ast.SQLNode) error {
+	switch x := node.(type) {
+	case *ast.ColumnType:
+		o := x.Options
+		if o == nil {
+			return nil
+		}
+		if o.EngineAttribute != nil || o.SecondaryEngineAttribute != nil {
+			return denied
+		}
+		return ast.Walk(a.visit, o.Default, o.OnUpdate, o.As, o.Reference)
+	case *ast.IndexDefinition:
+		for _, opt := range x.Options {
+			switch systemName(opt.Name) {
+			case "WITH PARSER", "ENGINE_ATTRIBUTE", "SECONDARY_ENGINE_ATTRIBUTE":
+				return denied
+			}
+		}
+		for _, col := range x.Columns {
+			if col.Expression != nil {
+				if err := ast.Walk(a.visit, col.Expression); err != nil {
+					return err
+				}
+			}
+		}
+	case *ast.PartitionDefinitionOptions:
+		if x.DataDirectory != nil || x.IndexDirectory != nil || x.TableSpace != "" {
+			return denied
+		}
+	case *ast.SubPartitionDefinitionOptions:
+		if x.DataDirectory != nil || x.IndexDirectory != nil || x.TableSpace != "" {
+			return denied
+		}
+	case *ast.PartitionEngine:
+		if !localEngine(x.Name) {
+			return denied
+		}
 	}
+	return nil
 }

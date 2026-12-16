@@ -84,7 +84,7 @@ http:
 
 工具注册不要求数据库在线。同一会话连续执行 SQL 或切换已知连接时，复用最近一次列举或重载返回的列表和版本。语法错误和权限拒绝无需重新列举。
 
-每个连接池独立缓存探测结果 30 秒，包括成功和失败。并发列举共享正在进行的探测。缓存到期无需主动列举。列举只对没有有效缓存的可见连接池并行执行 Ping，无空闲连接时使用各自的 `connectTimeout`，有空闲连接时限时 3 秒。普通列举的所有探测共享 3 秒总预算。未完成的探测返回 `PROBE_TIMEOUT` 和未知状态，本次超时不写入缓存。重载保留各池独立时限。SQL 执行成功会刷新状态，连接异常会使缓存失效。重载会强制重新探测所有可见连接池。连接池初始化或探测失败的连接返回 `available: false` 和脱敏的 `error`，其他连接仍可使用。仅当所有可见连接探测成功时，重载结果中的 `connectionVerified` 才为真。若另有 `status: unknown`，则 `available: false` 表示暂时无法确认，请稍后重查。Ping 只反映当前连通性，不能证明 SQL 权限。
+每个连接池独立缓存探测结果 30 秒，包括成功和失败。并发列举共享正在进行的探测。缓存到期无需主动列举。列举只对没有有效缓存的可见连接池并行执行 Ping，无空闲连接时使用各自的 `connectTimeout`，有空闲连接时限时 3 秒。普通列举的所有探测共享 3 秒总预算。未完成的探测返回 `PROBE_TIMEOUT` 和未知状态，本次超时不写入缓存。重载保留各池独立时限。SQL 执行成功会刷新状态，连接异常会使缓存失效。重载会强制重新探测所有可见连接池。连接池初始化或探测失败的连接返回 `available: false` 和脱敏的 `error`，其他连接仍可使用。仅当所有可见连接探测成功时，重载结果中的 `connectionVerified` 才为真。若 `status` 为 `unknown`，则 `available: false` 表示暂时无法确认，请稍后重查。Ping 只反映当前连通性，不能证明 SQL 权限。
 
 即使所有连接都不可用，有效配置也会在重载后生效，不会回退到旧凭据。网络恢复后，失败状态最多可能保留 30 秒，可等缓存过期后再查看状态。建池失败时，请修正文件或凭据，再重载 YAML 或重启服务。
 
@@ -158,6 +158,8 @@ SHOW CREATE TABLE purchases;
 
 ## 写入权限与结构变更
 
+> `0.1.4` 版新增对 `JSON_TABLE`、`RENAME TABLE`、外键定义、创建分区表、`CREATE TABLE … LIKE` 和 `CREATE TABLE … SELECT` 的支持。
+
 将以下配置加入 `env` 对象并重启。只有 `dev` 会增加 UPDATE 权限，新增、删除和 DDL 仍然关闭。生产连接保持只读。同一连接下的所有库共享一组权限。
 
 ```json
@@ -170,14 +172,20 @@ SHOW CREATE TABLE purchases;
 
 YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量与 YAML 字段对照](#环境变量与默认值)。
 
-五项都关闭时，该连接不显示。至少需要保留一个可用连接。组合语句需要同时满足相关权限。
+五项都关闭时，该连接不显示。至少需要保留一个可用连接。组合语句需要同时满足相关权限。写入中包含子查询时还需 SELECT。
 
 | SQL | 所需权限（省略 `ALLOW_` 前缀） |
 | --- | --- |
-| `UPDATE` / `DELETE` （多表） | 对应的修改或删除权限加 SELECT |
+| `SELECT`、支持的 `SHOW`、`DESCRIBE` 和 `EXPLAIN SELECT` | SELECT |
+| `INSERT … VALUES` | INSERT |
+| 单表 `UPDATE t …` / `DELETE FROM t …` | 对应的 UPDATE 或 DELETE |
+| 多表 `UPDATE` / `DELETE` 语法，包括 `DELETE x FROM t AS x …` | 对应的 UPDATE 或 DELETE 加 SELECT |
 | `INSERT … SELECT` | INSERT + SELECT |
 | `INSERT … ON DUPLICATE KEY UPDATE` | INSERT + UPDATE |
-| `REPLACE` | INSERT + DELETE |
+| `REPLACE` | INSERT + DELETE，`REPLACE … SELECT` 还需 SELECT |
+| `CREATE TABLE … LIKE` | DDL + SELECT |
+| `CREATE TABLE … SELECT` | DDL + INSERT + SELECT，使用 `REPLACE` 时还需 DELETE |
+| `RENAME TABLE`、定义外键、在 `CREATE TABLE` 中定义分区 | DDL |
 | 创建普通表、添加列、重命名列、设置或删除默认值、变更检查约束 | DDL |
 | 创建、删除或重命名索引，包括 `ALTER TABLE … ADD INDEX` 和 `ADD UNIQUE KEY` | DDL |
 | 设置 `AUTO_INCREMENT`、`ROW_FORMAT`、`COMMENT`、默认字符集等普通表选项 | DDL |
@@ -194,7 +202,15 @@ CREATE TABLE items (id BIGINT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(100))
 ALTER TABLE items ADD INDEX idx_label (label);
 ```
 
-显式指定的存储引擎限 InnoDB、MyISAM、MEMORY、CSV 和 ARCHIVE。外部连接、目录选项、外键定义、分区操作、临时表和基于其他表建表仍受限制。MCP 无法确认授权范围时会拒绝执行，可查看返回的 `hint` 定位受限操作或选项。
+所有来源库和目标库都必须在当前连接的授权范围内，包括每组表重命名的两端和外键引用的表所在的库。显式指定的存储引擎限 InnoDB、MyISAM、MEMORY、CSV 和 ARCHIVE。外部连接、目录选项、临时表和通过 `ALTER TABLE` 修改分区仍受限制。请使用 `RENAME TABLE` 重命名表。MCP 无法确认所需权限时会拒绝执行，可查看返回的 `hint` 定位受限操作或选项。
+
+`JSON_TABLE` 可以读取绑定的 JSON 文档或授权范围内的表列。例如，给下面的查询绑定字符串 `[1,2]`。
+
+```sql
+SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS (v INT PATH '$')) AS j;
+```
+
+遇到无法识别的会话 SQL 模式时，MCP 会拒绝执行。解析时会考虑 `ANSI_QUOTES` 和 `NO_BACKSLASH_ESCAPES`，执行时将 SQL 原文和绑定值分别发送给 MySQL。由于解析器对运算符的解释有差异，启用 `PIPES_AS_CONCAT` 时使用 `||`、启用 `HIGH_NOT_PRECEDENCE` 时使用 `NOT` 的语句会被拒绝。
 
 **授权边界**：MCP 在本地解析单条 SQL，校验直接引用的数据库、操作权限和参数数量。授权库中的表和视图均可访问，不逐表查询元数据。视图可能按定义者权限读取其他库。触发器、外键级联和存储引擎行为由 MySQL 控制。请使用最小权限账号并审查对象定义。每条物理连接首次执行时检查会话并确保开启自动提交。写入结果不明时禁止自动重试，非事务表可能部分生效，重复键等服务端错误也可能附带 `outcomeUnknown: true`。
 
@@ -317,11 +333,14 @@ ORDER BY ORDINAL_POSITION
 
 列举和重载时，仅不可用的连接附带 `profiles[].error`。工具执行失败时，诊断直接位于 MCP 错误结果的 `structuredContent` 和 JSON 文本中。读取 `layer`、`code`、`message` 和 `hint`。MySQL 服务端错误附带 `mysqlCode` 和有效的 `sqlState`。例如 `MYSQL_PERMISSION_DENIED` 表示数据库账号授权不足，`POLICY` 层的 `PERMISSION_DENIED` 表示 MCP 策略拒绝。
 
-在与 MCP 客户端相同的环境下执行 `npx -y @acexy/mysql-mcp --check dev`。该命令执行认证连接检查后退出，不验证 SQL 权限。
+在与 MCP 客户端相同的环境下执行 `npx -y @acexy/mysql-mcp --check dev`。该命令执行认证连接检查后退出，总时限为 12 秒，不验证 SQL 权限。
 
 | 现象 | 排查方法 |
 | --- | --- |
 | `REVISION_REQUIRED` | 写入与 DDL 必须传入目标连接所在列表的顶层版本号。 |
+| `PROBE_TIMEOUT` | 列举连接的 3 秒总预算已用尽，请稍后再检查该连接。 |
+| `SQL_UNSUPPORTED` | 根据 `hint` 检查语法、会话 SQL 模式或不受支持的语句选项。 |
+| `RESULT_ERROR` | 检查结果预算和返回列数。执行写入和 DDL 前至少需要 96 字节预算。 |
 | `POOL_BUSY` / `HEALTH_CHANGED` | 池已满或探测期间状态变化时无法确认状态，返回 available=false 和原因，不缓存为故障。稍后重查。 |
 | `PROXY` | 检查代理可达性、认证、HTTPS 证书或 CONNECT 策略。 |
 | `SSH` | 根据错误码检查跳板机、主机密钥、私钥、登录认证或转发权限。 |
@@ -329,7 +348,7 @@ ORDER BY ORDINAL_POSITION
 | `TRANSPORT` | 传输异常，无法确认具体故障节点。检查整条连接路径。 |
 | `QUERY_TIMEOUT` | 检查执行计划和锁等待。 |
 | `INVALID_PARAMS` | 核对参数数量、顺序及长度，字符串和注释中的问号不计入。 |
-| `outcomeUnknown: true` / `OUTCOME_UNKNOWN` | 先核实写入结果，不要自动重试。 |
+| `outcomeUnknown: true` / `OUTCOME_UNKNOWN` | 先核实写入结果，不要自动重试。即使出现重复键等服务端错误，部分写入也可能已经生效。 |
 | `SERVER_BUSY` | 调用数量或参数总量超限。连接池满且等待超时返回 `POOL_BUSY`。请等待已有调用完成。 |
 | HTTP 429 | 最多并发处理 32 个已认证请求。按 Retry-After 等待。 |
 | `CONFIGURATION_CHANGED` | 重新列举并确认目标。不要自动重试结果不明的写入。 |
@@ -406,7 +425,7 @@ ORDER BY ORDINAL_POSITION
 | `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | 包括等待连接和读取结果的时间。 上限 30m。 |
 | `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | 每个池最多打开的连接数。 上限 128。 |
 | `MAX_ROWS` | `limits.maxRows` | `500` | 最多返回的行数。 上限 100000。 |
-| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。 上限 33554432 (32 MiB)。 |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。上限 33554432 字节（32 MiB）。写入和 DDL 至少需要 96 字节。 |
 
 空闲期间不会周期性发送 MySQL Ping。每个连接池最多保留两个空闲连接，空闲回收时间为 2 分钟，连接总寿命为 15 分钟。若代理或跳板机关闭了空闲连接，下次访问可能需要重新建连。仅符合条件的读取可重试一次。
 

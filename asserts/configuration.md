@@ -158,6 +158,8 @@ The production profile lists `orders`, `users` and `payment`. If those tables ex
 
 ## SQL permissions
 
+> Version `0.1.4` adds support for `JSON_TABLE`, `RENAME TABLE`, foreign key definitions, partitioned table creation, `CREATE TABLE … LIKE` and `CREATE TABLE … SELECT`.
+
 Merge this entry into the `env` object above and restart. Only `dev` gains UPDATE. INSERT, DELETE and DDL remain off. The production profile stays read-only. All databases within a profile share the same policy.
 
 ```json
@@ -170,14 +172,20 @@ Use the `MCP_MYSQL_DEV_` prefix for the development profile. Replace `DEV` with 
 
 In YAML, set `permissions: [select, update]` under `dev`. See the [environment and YAML reference](#environment-variables).
 
-Disable all five to hide a profile. At least one profile must remain enabled. Compound statements require all relevant permissions.
+Disable all five to hide a profile. At least one profile must remain enabled. Compound statements require all relevant permissions. A subquery in a write also requires SELECT.
 
 | SQL | Required flags (omit `ALLOW_` here) |
 | --- | --- |
-| `UPDATE` / `DELETE` (multi-table) | UPDATE or DELETE, plus SELECT |
+| `SELECT`, supported `SHOW`, `DESCRIBE` and `EXPLAIN SELECT` | SELECT |
+| `INSERT … VALUES` | INSERT |
+| Single-table `UPDATE t …` / `DELETE FROM t …` | UPDATE or DELETE |
+| Multi-table `UPDATE` / `DELETE`, including `DELETE x FROM t AS x …` | UPDATE or DELETE, plus SELECT |
 | `INSERT … SELECT` | INSERT + SELECT |
 | `INSERT … ON DUPLICATE KEY UPDATE` | INSERT + UPDATE |
-| `REPLACE` | INSERT + DELETE |
+| `REPLACE` | INSERT + DELETE, plus SELECT for `REPLACE … SELECT` |
+| `CREATE TABLE … LIKE` | DDL + SELECT |
+| `CREATE TABLE … SELECT` | DDL + INSERT + SELECT, plus DELETE for `REPLACE` |
+| `RENAME TABLE`, foreign key definitions, partitioning in `CREATE TABLE` | DDL |
 | Create an ordinary table, add a column, rename a column, set or drop a default, change a check constraint | DDL |
 | Create, drop or rename an index, including `ALTER TABLE … ADD INDEX` and `ADD UNIQUE KEY` | DDL |
 | Set ordinary table options such as `AUTO_INCREMENT`, `ROW_FORMAT`, `COMMENT` or the default character set | DDL |
@@ -194,7 +202,15 @@ CREATE TABLE items (id BIGINT AUTO_INCREMENT PRIMARY KEY, label VARCHAR(100))
 ALTER TABLE items ADD INDEX idx_label (label);
 ```
 
-Explicit engine choices are limited to InnoDB, MyISAM, MEMORY, CSV and ARCHIVE. External connections, directory options, foreign key definitions, partition operations, temporary tables and table creation from other tables remain restricted. MCP rejects statements when it cannot establish the required permissions. Check the returned `hint` for the affected operation or option.
+All source and destination databases must belong to the selected profile, including every rename pair and every referenced table in a foreign key. Explicit engine choices are limited to InnoDB, MyISAM, MEMORY, CSV and ARCHIVE. External connections, directory options, temporary tables and partition changes in `ALTER TABLE` remain restricted. Use `RENAME TABLE` for table renames. MCP rejects statements when it cannot establish the required permissions. Check the returned `hint` for the affected operation or option.
+
+`JSON_TABLE` can read a bound document or a column from an authorized source. For example, bind the string `[1,2]` to the single placeholder in this query.
+
+```sql
+SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS (v INT PATH '$')) AS j;
+```
+
+MCP rejects unknown session SQL modes. It accounts for `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` when parsing. It sends the original SQL and bound values to MySQL. Statements using `||` under `PIPES_AS_CONCAT` or `NOT` under `HIGH_NOT_PRECEDENCE` are rejected because the parser interprets those operators differently.
 
 **Access scope** — MCP checks direct database references, operation permissions and parameter counts locally. Tables and views in allowed databases are eligible without per-table metadata queries. Definer views may read other databases. MySQL handles triggers, cascading foreign keys and storage engine behavior. Review object definitions and use least-privilege accounts. Each physical connection checks its session and enables autocommit if needed before its first statement. Nontransactional writes can partially succeed. Never automatically retry an uncertain write.
 
@@ -317,11 +333,14 @@ Use `LIMIT` for exploratory reads. Truncation closes the physical connection so 
 
 Only unavailable profiles include `profiles[].error` in list and reload responses. When a tool operation fails, read `layer`, `code`, `message` and `hint` directly from the error result’s `structuredContent` or JSON text. MySQL server errors include `mysqlCode` and a valid `sqlState` when available. `MYSQL_PERMISSION_DENIED` indicates a MySQL grant problem. `PERMISSION_DENIED` in the `POLICY` layer indicates an MCP policy restriction.
 
-With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --check dev`. This performs an authenticated ping and exits. It does not test SQL permissions.
+With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --check dev`. This runs an authenticated ping with a 12-second overall timeout and exits. It does not test SQL permissions.
 
 | Symptom | Check |
 | --- | --- |
 | `REVISION_REQUIRED` | Supply the top-level revision from the latest profile list or reload for writes and DDL. |
+| `PROBE_TIMEOUT` | The shared three-second list deadline expired. Check the profile again later. |
+| `SQL_UNSUPPORTED` | Check the reported syntax, session SQL mode or unsupported statement option in `hint`. |
+| `RESULT_ERROR` | Check the result budget and the number of columns. Writes and DDL require at least 96 bytes before execution. |
 | `POOL_BUSY` / `HEALTH_CHANGED` | All connections are in use or health changed during the probe. Health is unknown. The probe returns available=false with an error and does not cache a failure. Check again later. |
 | `PROXY` | Check proxy reachability, authentication, HTTPS certificates or CONNECT policy. |
 | `SSH` | Use the code to check jump host access, host keys, private keys, authentication or forwarding permissions. |
@@ -406,7 +425,7 @@ Environment flags are independent. A YAML list replaces the defaults. To keep re
 | `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | Includes waiting for a connection and reading results. Maximum 30m. |
 | `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | Maximum open connections per pool. Maximum 128. |
 | `MAX_ROWS` | `limits.maxRows` | `500` | Maximum returned rows. Maximum 100000. |
-| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. Maximum 33554432 (32 MiB). |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. Maximum 33554432 (32 MiB). Writes and DDL require at least 96 bytes. |
 
 Idle connections receive no periodic MySQL pings. The pool keeps up to two idle connections per profile, with a two-minute idle limit and a 15-minute lifetime. If a proxy or jump host closes an idle connection, the next request may need to reconnect. Only eligible reads can be retried once.
 

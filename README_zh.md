@@ -7,7 +7,7 @@
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
 [![npm 版本](https://img.shields.io/npm/v/@acexy/mysql-mcp.svg)](https://www.npmjs.com/package/@acexy/mysql-mcp)
-[![打包检查](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml/badge.svg?branch=main)](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml)
+[![PR 检查](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml/badge.svg?event=pull_request)](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml)
 [![M8ven 评分](https://m8ven.ai/badge/mcp/ai-acexy-mcp-mysql-e2qpte?v=3467ac14e629787187377f05aaaaf06f)](https://m8ven.ai/mcp/ai-acexy-mcp-mysql-e2qpte?s=readme)
 
 **一个 MCP 服务连接多个 MySQL 实例，按环境控制可访问的数据库和 SQL 权限。**
@@ -18,12 +18,15 @@
 
 - **无需重启 Agent 即可热更新** — 修改 [YAML 配置](asserts/configuration.zh-CN.md#yaml)后，调用 `reload_database` 即可在当前会话中增删连接、切换数据库或调整权限。
 - **一个 MCP 服务连接多个实例** — 用一份配置管理 1–32 个连接，分别设置账号、连接池和访问权限。
-- **按连接限定数据库范围** — 每个连接可授权多个库，允许范围内的跨库联查，检查 SQL 中直接引用的库名。
+- **按连接限定数据库范围** — 每个连接可授权多个库，允许在同一连接的授权范围内跨库联查。
 - **默认只读，按需授权** — 每个连接可独立控制查询、新增、修改、删除和 DDL 权限。
+- **执行前预检 SQL** — 服务在向 MySQL 发送语句前，用 Vitess 解析 SQL，核对直接引用的数据库和所需操作权限。无法确认授权时，服务会拒绝整条语句。例如，`INSERT … SELECT` 需要同时具备新增和查询权限，嵌套子查询中直接引用的库也须在授权范围内。
 - **复杂 SQL 原样执行** — 支持 JOIN、子查询、CTE 和 UNION，通过校验的 SQL 不会被拆分或追加 `LIMIT`。
 - **参数绑定防止值注入** — 用 `?` 和 `params` 单独传值，保留引号、分号、反斜杠、中文和表情符号，无需手动拼接 SQL。
 - **代理与 SSH 隧道** — 支持 SOCKS5、HTTP CONNECT、HTTPS CONNECT 和 SSH，也可[通过代理连接 SSH 跳板机](asserts/configuration.zh-CN.md#代理与跳板机)。
 - **两种传输方式** — 默认使用 stdio，也可通过带令牌认证的本地 Streamable HTTP 服务开放指定连接。
+
+> **0.1.4 新增** — 在授权范围内查询时可使用 `JSON_TABLE` 和 `JSON_VALUE`。
 
 ### 多连接示例
 
@@ -133,7 +136,7 @@ MCP_MYSQL_DEV_PASSWORD = "YOUR_DEV_PASSWORD"
 
 首次配置后启动 MCP 服务，确认客户端能发现[对应工具](#mcp-工具)，然后让助手执行一次只读查询。
 
-> Use the dev profile to check the current database and list its tables.
+> 用 dev 连接查看当前数据库，并列出其中的表。
 
 你应该能看到 `shop_dev` 和它的表。
 
@@ -172,7 +175,7 @@ YAML 模式下，在 `databases` 中增加连接后调用 `reload_database`。�
 
 请将 `1` 替换为最近响应中的 `revision`。每次启动随机生成初始版本号。写入和 DDL 必须传入最新版本号，查询也建议传入。固定 SQL 可直接执行，省略 `params`。动态值或不可信的输入用不加引号的 `?` 占位，按顺序放入 `params` 字符串数组。连续查询或切换已知连接时，复用最近一次列举或重载返回的列表及版本。连接状态缓存 30 秒，重载会强制重新探测。如果重载响应丢失，请重新列举以确认当前版本。
 
-查看各连接的 `available` 和失败时的 `error` 对象（故障层、错误码、说明和排查建议）。当 `status` 为 `unknown` 时，`available: false` 表示暂时无法确认连接状态，请稍后再检查。单个连接不可用不影响其他连接。
+查看各连接的 `available` 和失败时的 `error` 对象（`layer`、`code`、`message`、`hint`）。当 `status` 为 `unknown` 时，`available: false` 表示暂时无法确认连接状态，请稍后再检查。单个连接不可用不影响其他连接。
 
 ## 许可证
 

@@ -162,7 +162,7 @@ func TestReloadHTTPScope(t *testing.T) {
 	}
 }
 
-// 用内存驱动模拟成功、失败与超时，不建立真实数据库连接。
+// Simulate success, failure and timeouts with an in-memory driver.
 type probeDriver struct {
 	ping func(context.Context) error
 }
@@ -210,7 +210,7 @@ func TestIsolatedProfiles(t *testing.T) {
 		}
 	}
 	check(rt.list(t.Context()))
-	if _, _, err := rt.execute(t.Context(), nil, statement{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "MYSQL_TLS_FAILED") {
+	if _, err := rt.execute(t.Context(), statement{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "MYSQL_TLS_FAILED") {
 		t.Fatal(err)
 	}
 	result, err := rt.reload(t.Context())
@@ -286,7 +286,7 @@ func TestReloadDrainsOutsideLock(t *testing.T) {
 	defer rt.close()
 	query := make(chan error, 1)
 	go func() {
-		_, _, err := rt.execute(t.Context(), nil, statement{Profile: "old", SQL: "SELECT 1"})
+		_, err := rt.execute(t.Context(), statement{Profile: "old", SQL: "SELECT 1"})
 		query <- err
 	}()
 	select {

@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// 保留 MySQL 驱动的上下文和参数绑定能力。
+// Preserve the MySQL driver's context support and parameter binding.
 type mysqlSession interface {
 	driver.Conn
 	driver.Pinger
@@ -21,7 +21,7 @@ type mysqlSession interface {
 	driver.NamedValueChecker
 }
 
-// 将拨号得到的传输绑定到本次新建的物理连接，供取消和提前截断使用。
+// Associate the dialed transport with its physical connection for cancellation and early truncation.
 type wireKey struct{}
 type wireHandle struct{ conn net.Conn }
 
@@ -55,9 +55,9 @@ type sessionConn struct {
 	initialized bool
 }
 
-// 连接由 database/sql 独占借出，空闲回收和再次借出均交给标准库与原驱动。
+// The pool lends each connection exclusively and handles idle cleanup and reuse with the driver.
 func (c *sessionConn) Close() error {
-	// 驱动关闭会发送 COM_QUIT，防止对端停止读取导致旧池一直无法释放。
+	// Bound the COM_QUIT write so a stalled peer cannot block retirement of the old pool.
 	if c.wire != nil && c.wire.conn != nil {
 		timer := time.AfterFunc(3*time.Second, c.wire.abort)
 		defer timer.Stop()

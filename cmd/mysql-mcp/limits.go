@@ -16,7 +16,7 @@ const (
 var serverBusy = problem("POOL", "SERVER_BUSY", "Tool call or byte budget exhausted.", "Wait for active calls to finish.")
 var configurationChanged = problem("CONFIG", "CONFIGURATION_CHANGED", "Profile configuration changed.", "Call list_database_profiles and confirm the target before executing SQL.")
 
-// 在 SDK 解码具体工具参数前限制在途调用。控制工具预留独立名额，避免连接等待占满控制工具的名额。
+// Limit calls before the SDK decodes tool arguments. Reserve control slots so pool waits cannot block them.
 func limitToolCalls(next mcp.MethodHandler) mcp.MethodHandler {
 	var mu sync.Mutex
 	var sqlCalls, controlCalls, bytes int

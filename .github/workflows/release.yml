@@ -36,6 +36,8 @@ jobs:
   checks:
     needs: guard
     uses: ./.github/workflows/package-check.yml
+    with:
+      release_tag: ${{ github.ref_name }}
 
   publish:
     needs: checks

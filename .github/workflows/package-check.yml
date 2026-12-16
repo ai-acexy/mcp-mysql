@@ -1,45 +1,59 @@
-name: Package check
+name: Project checks
 on:
   workflow_call:
-  push:
-    branches: [main]
+    inputs:
+      release_tag:
+        required: true
+        type: string
   workflow_dispatch:
   pull_request:
 permissions:
   contents: read
 jobs:
-  package:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
-    runs-on: ${{ matrix.os }}
+  quality:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - &setup-node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - &setup-go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: false
-      - name: Verify Go and npm entry point
+      - &verify
+        name: Verify Go and Node.js
         shell: bash
         run: |
-          go mod verify
           go vet ./...
           go test ./...
           node --test scripts/publish-release.test.mjs
+      - name: Check modules and launcher with fixtures
+        if: github.event_name == 'pull_request'
+        run: |
+          go mod verify
+          node scripts/smoke-npx.mjs
+      # pack.mjs verifies Go modules before building all five native packages.
+      - name: Build and verify the six archives on Linux
+        if: github.event_name != 'pull_request'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
           node scripts/pack.mjs
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            node scripts/check-release.mjs --archives-only
+          else
+            node scripts/check-release.mjs "$RELEASE_TAG"
+          fi
           node scripts/smoke-npx.mjs --real
-      # 标签发布只使用 Linux 已验证的制品，其他平台仅检查兼容性。
-      - name: Check release archives
-        if: github.ref_type == 'tag' && matrix.os == 'ubuntu-24.04'
-        run: node scripts/check-release.mjs "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type == 'tag' && matrix.os == 'ubuntu-24.04'
+        if: github.event_name != 'pull_request'
         with:
           name: npm-${{ github.sha }}
           path: |
@@ -47,3 +61,24 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
           compression-level: 0
+
+  compatibility:
+    needs: quality
+    if: github.event_name != 'pull_request'
+    strategy:
+      matrix:
+        os: [macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - *setup-node
+      - *setup-go
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-${{ github.sha }}
+          path: dist
+          digest-mismatch: error
+      - run: go mod verify
+      - *verify
+      - name: Launch the Linux-built archives
+        run: node scripts/smoke-npx.mjs --real

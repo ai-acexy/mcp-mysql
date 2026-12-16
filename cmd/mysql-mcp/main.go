@@ -20,7 +20,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var version = "0.1.1-dev"
+// Release builds inject the package version with -ldflags.
+var version = "dev"
 
 func pool(p config.Profile) (*profilePool, error) {
 	password := p.Password()
@@ -32,11 +33,11 @@ func pool(p config.Profile) (*profilePool, error) {
 		return nil, err
 	}
 	c := mysql.NewConfig()
-	// 驱动关闭已中断的传输时可能写出原始地址，仅使用本服务的脱敏诊断。
+	// Use sanitized diagnostics because the driver may log raw addresses when closing an interrupted connection.
 	c.Logger = &mysql.NopLogger{}
 	c.User, c.Passwd, c.Net, c.Addr, c.DBName = p.User, password, "tcp", p.Address, p.Database
 	c.Timeout = p.ConnectTimeout
-	// SSH 转发通道未必支持单独设置读写期限，仍由请求上下文控制总时限。
+	// SSH channels may lack independent read and write deadlines. The request context still bounds total time.
 	if p.SSH == nil {
 		c.ReadTimeout = p.QueryTimeout
 		c.WriteTimeout = p.QueryTimeout

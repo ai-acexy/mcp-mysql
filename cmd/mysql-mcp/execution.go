@@ -33,7 +33,7 @@ func (g queryTarget) check(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// 只把借用连接的等待绑定到当前配置，重载不取消已经开始的 SQL。
+// Bind only the pool wait to the current configuration so a reload leaves running SQL alone.
 func (g queryTarget) borrow(ctx context.Context) (*sql.Conn, error) {
 	if err := g.check(ctx); err != nil {
 		return nil, err
@@ -60,7 +60,7 @@ func (g queryTarget) borrow(ctx context.Context) (*sql.Conn, error) {
 	return conn, nil
 }
 
-func (g queryTarget) execute(ctx context.Context, p config.Profile, input statement) (*mcp.CallToolResult, any, error) {
+func (g queryTarget) execute(ctx context.Context, p config.Profile, input statement) (*mcp.CallToolResult, error) {
 	data, err := g.runQuery(ctx, p, input)
 	if err == nil {
 		g.pool.health.update(true)
@@ -68,16 +68,16 @@ func (g queryTarget) execute(ctx context.Context, p config.Profile, input statem
 		g.pool.health.update(false)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(data) > p.MaxBytes {
-		return nil, nil, resultError("Response exceeds budget.")
+		return nil, resultError("Response exceeds budget.")
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil, nil
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil
 }
 
-// 在 Scan 回调内消费驱动缓冲区，避免 database/sql 先复制整个大字段。
-// 字节切片只在本次回调期间有效，不保留给下一行。
+// Consume the driver buffer in Scan before database/sql copies a large field.
+// The byte slice is valid only during this callback.
 type resultCell struct {
 	value     *any
 	remaining *int
@@ -94,7 +94,7 @@ func (c resultCell) Scan(src any) error {
 			return nil
 		}
 		if utf8.Valid(x) {
-			// 在复制和编码前扣除 encoding/json 的转义开销，避免大字段膨胀后才截断。
+			// Account for JSON escaping before copying or encoding a large field.
 			for i, b := range x {
 				switch b {
 				case '"', '\\', '\b', '\f', '\n', '\r', '\t':
@@ -149,8 +149,8 @@ func (g queryTarget) runQuery(ctx context.Context, p config.Profile, input state
 	if err == nil || ctx.Err() != nil || !errors.As(err, &d) || d.OutcomeUnknown || !d.transientConnection() {
 		return result, err
 	}
-	// 建连阶段还没有会话模式，只在默认模式可确认是授权查询时重试。
-	// 新连接仍按实际模式重新授权，且重试路径绝不允许执行写入。
+	// A failed connection has no session mode. Retry only reads authorized under the default mode.
+	// Recheck the new session's actual mode and never replay a write.
 	if d.connectFailed {
 		plan, checkErr := query.Authorize(input.SQL, "", p, input.Params...)
 		if checkErr != nil || plan.Write || plan.DDL || ctx.Err() != nil {
@@ -159,7 +159,7 @@ func (g queryTarget) runQuery(ctx context.Context, p config.Profile, input state
 	}
 	result, err = g.runQueryOnce(ctx, p, input, values, true)
 	if err != nil {
-		// 池忙等诊断可能是共享对象，不能原地修改。
+		// Copy shared diagnostics such as pool-busy errors before updating them.
 		failure := *toolDiagnostic(err)
 		failure.RetryCount = 1
 		return nil, &failure
@@ -177,7 +177,7 @@ func (g queryTarget) runQueryOnce(ctx context.Context, p config.Profile, input s
 	if err := conn.Raw(func(c any) error { wire = c.(*sessionConn).wire; return nil }); err != nil {
 		return nil, err
 	}
-	// 包括驱动关闭 Rows、排空结果及 SSH 通道时的取消。
+	// Keep cancellation active while the driver closes rows, drains results or closes SSH channels.
 	done := make(chan struct{})
 	stopAbort := context.AfterFunc(ctx, func() { defer close(done); wire.abort() })
 	defer func() {
@@ -195,7 +195,7 @@ func (g queryTarget) runQueryOnce(ctx context.Context, p config.Profile, input s
 	if err != nil {
 		return nil, err
 	}
-	// 以授权完成后的最终版本校验为执行起点，重试也必须重新通过。
+	// Every attempt must pass the final revision check after authorization before executing.
 	if err := g.check(ctx); err != nil {
 		return nil, err
 	}

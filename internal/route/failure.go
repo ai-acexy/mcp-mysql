@@ -6,7 +6,7 @@ import (
 	"net"
 )
 
-// Failure 保留失败的实际阶段。底层错误只用于本地分类，不能直接发给客户端。
+// Failure records the actual stage. Underlying errors are for local classification only.
 type Failure struct {
 	Code string
 	Err  error
@@ -23,7 +23,7 @@ func failed(code string, err error) error {
 	return &Failure{Code: code, Err: err}
 }
 
-// 上游代理先失败时，外层 SSH 不得覆盖原有分类。
+// Preserve the upstream proxy failure when SSH reports a secondary error.
 func classifyDial(d Dial, layer string) Dial {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := d(ctx, network, address)
@@ -33,7 +33,7 @@ func classifyDial(d Dial, layer string) Dial {
 		var timeout net.Error
 		code := layer + "_CONNECTION_FAILED"
 		if layer == "PROXY" {
-			// x/net 的 SOCKS5 认证错误没有导出的类型，仅识别依赖中固定的错误文本。
+			// The x/net SOCKS5 authentication error has no exported type. Match only its known text.
 			cause := err
 			for errors.Unwrap(cause) != nil {
 				cause = errors.Unwrap(cause)

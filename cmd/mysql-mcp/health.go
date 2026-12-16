@@ -7,7 +7,9 @@ import (
 	"time"
 )
 
-// 状态跟随物理连接池，替换同名连接时不继承旧结果。
+const healthTTL = 30 * time.Second
+
+// Health belongs to the pool. A replacement with the same alias starts with no cached status.
 type profilePool struct {
 	*sql.DB
 	health poolHealth
@@ -36,7 +38,7 @@ func (p *profilePool) busy() bool {
 	return st.MaxOpenConnections > 0 && st.InUse >= st.MaxOpenConnections
 }
 
-// 只由业务调用更新代次，避免较早发起的 Ping 覆盖后续执行结果。
+// Only SQL calls advance the generation so a late ping cannot overwrite a newer result.
 func (h *poolHealth) update(connected bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -44,11 +46,11 @@ func (h *poolHealth) update(connected bool) {
 	h.expires = time.Time{}
 	h.failure = nil
 	if connected {
-		h.expires = time.Now().Add(30 * time.Second)
+		h.expires = time.Now().Add(healthTTL)
 	}
 }
 
-// 等待者可独立取消。发起者取消时，不将取消结果缓存为连接故障。
+// Waiters cancel independently. Never cache the initiating caller's cancellation as a connection failure.
 func (p *profilePool) probe(ctx context.Context, force bool) *diagnostic {
 	h := &p.health
 	for {
@@ -86,7 +88,7 @@ func (p *profilePool) probe(ctx context.Context, force bool) *diagnostic {
 			}
 		} else if !busy && (ctx.Err() == nil || context.Cause(ctx) == errProbeTimeout) {
 			h.failure = result
-			h.expires = time.Now().Add(30 * time.Second)
+			h.expires = time.Now().Add(healthTTL)
 		}
 		close(h.probing)
 		h.probing = nil
