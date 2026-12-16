@@ -79,13 +79,13 @@ func TestExecutionRoundTrips(t *testing.T) {
 	}
 	db.health.update(true)
 	s.fail = true
-	_, _, err = gate.execute(t.Context(), p, stmt)
+	_, err = gate.execute(t.Context(), p, stmt)
 	if !connectionFailure(err) || !db.health.expires.IsZero() {
 		t.Fatal("stale cache", err)
 	}
 }
 
-func TestPrecheckAndLargeCell(t *testing.T) {
+func TestPrecheckBeforeBorrow(t *testing.T) {
 	p := config.Profile{Allow: config.Permissions{Update: true}, QueryTimeout: time.Second}
 	for stmt, want := range map[string]string{"UPDATE items SET n=1": "REVISION_REQUIRED", "DELETE FROM items": "PERMISSION_DENIED", "SELECT 1": "PERMISSION_DENIED"} {
 		_, err := (queryTarget{}).runQuery(t.Context(), p, statement{SQL: stmt})
@@ -93,6 +93,9 @@ func TestPrecheckAndLargeCell(t *testing.T) {
 			t.Fatal(stmt, err)
 		}
 	}
+}
+
+func TestOversizedCell(t *testing.T) {
 	var value any
 	left := 64
 	cell := resultCell{&value, &left}
@@ -127,7 +130,7 @@ func TestEscapedCellBudget(t *testing.T) {
 	}
 }
 
-// 模拟驱动已经读入的大行，覆盖扫描、截断和 MCP 结果封装，排除网络和驱动读包。
+// Start with a buffered row to measure scanning, truncation and MCP encoding without network or packet reads.
 type largeRowSession struct {
 	countingSession
 	data []byte
@@ -152,7 +155,7 @@ func BenchmarkLargeRowResponse(b *testing.B) {
 			p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 1, MaxBytes: 512 << 10}
 			b.ReportAllocs()
 			for b.Loop() {
-				result, _, err := g.execute(b.Context(), p, statement{SQL: "SELECT v FROM t"})
+				result, err := g.execute(b.Context(), p, statement{SQL: "SELECT v FROM t"})
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -198,13 +201,17 @@ func TestCreateTableExecution(t *testing.T) {
 	db := sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})
 	defer db.Close()
 	gate := queryTarget{pool: &profilePool{DB: db}}
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{DDL: true}, QueryTimeout: time.Second, MaxBytes: 256}
+	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{DDL: true}, QueryTimeout: time.Second, MaxBytes: 95}
 	revision := 1
 	const create = "CREATE TABLE d.items(id BIGINT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB AUTO_INCREMENT=100000000"
 	run := func(sql string) error {
 		_, err := gate.runQuery(t.Context(), p, statement{SQL: sql, Revision: &revision})
 		return err
 	}
+	if err := run(create); err == nil || toolDiagnostic(err).Code != "RESULT_ERROR" {
+		t.Fatalf("expected budget rejection before DDL, got %v", err)
+	}
+	p.MaxBytes = 96
 	if err := run(create); err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +223,7 @@ func TestCreateTableExecution(t *testing.T) {
 	if err := run(strings.Replace(create, "d.items", "outside.items", 1)); err == nil || toolDiagnostic(err).Code != "PERMISSION_DENIED" {
 		t.Fatal(err)
 	}
-	// 除会话核验外，只有获准的建表原文能到达驱动。
+	// Only session inspection and the original authorized CREATE statement should reach the driver.
 	if len(s.calls) != 2 || !strings.HasPrefix(s.calls[0], "SELECT @@SESSION.") || s.calls[1] != create {
 		t.Fatalf("unexpected database calls %v", s.calls)
 	}

@@ -29,7 +29,7 @@ type result struct {
 	Truncated bool     `json:"truncated"`
 }
 
-// 只在明确指定的本机测试实例创建随机命名的库和账号，不接触已有业务表。
+// Create isolated databases and users only on the designated local test instance. Leave existing tables untouched.
 func TestLocalMySQL(t *testing.T) {
 	port := os.Getenv("MYSQL_TEST_PORT")
 	user := os.Getenv("MYSQL_TEST_USER")
@@ -99,7 +99,9 @@ func TestLocalMySQL(t *testing.T) {
 	reader.User, reader.PasswordEnv, reader.Database = id, "MYSQL_TEST_READER_SECRET", a
 	ddl := p
 	ddl.Allow = config.Permissions{DDL: true}
-	profiles := map[string]config.Profile{"single": p, "both": both, "reader": reader, "ddl": ddl}
+	modes := p
+	modes.MaxOpen = 1
+	profiles := map[string]config.Profile{"single": p, "both": both, "reader": reader, "ddl": ddl, "modes": modes}
 	pools := map[string]*profilePool{}
 	for name, profile := range profiles {
 		db, err := pool(profile)
@@ -108,6 +110,10 @@ func TestLocalMySQL(t *testing.T) {
 		}
 		pools[name] = db
 		t.Cleanup(func() { db.Close() })
+	}
+	// Set the mode before the first session check in a dedicated pool with a single connection.
+	if _, err := pools["modes"].ExecContext(ctx, "SET SESSION sql_mode='ANSI_QUOTES,NO_BACKSLASH_ESCAPES'"); err != nil {
+		t.Fatal("set fixture SQL mode")
 	}
 	var label string
 	if err := pools["single"].QueryRowContext(ctx, "SELECT label FROM "+b+".items").Scan(&label); err != nil || label != b {
@@ -159,6 +165,18 @@ func TestLocalMySQL(t *testing.T) {
 			t.Fatal("unexpected result", name)
 		}
 	}
+	expect("modes", `SELECT CONCAT("label", 'a\', ?) FROM "`+a+`"."items"`, a+`a\!`, "!")
+	if msg := call("modes", `SELECT 'a\' FROM "`+b+`"."items"`, true); !strings.Contains(msg, "PERMISSION_DENIED") {
+		t.Fatal("expected denial under combined SQL modes")
+	}
+	expect("single", "SELECT SUM(j.v) FROM JSON_TABLE(?, '$[*]' COLUMNS(v INT PATH '$')) j", "3", "[1,2]")
+	expect("single", "SELECT j.v FROM items i JOIN JSON_TABLE(JSON_ARRAY(i.label), '$[*]' COLUMNS(v VARCHAR(80) PATH '$')) j ON TRUE", a)
+	derived := "SELECT j.v FROM (SELECT label FROM " + b + ".items LIMIT 1) d JOIN JSON_TABLE(JSON_ARRAY(d.label), '$[*]' COLUMNS(v VARCHAR(80) PATH '$')) j ON TRUE"
+	expect("both", derived, b)
+	if msg := call("single", derived, true); !strings.Contains(msg, "PERMISSION_DENIED") {
+		t.Fatal("expected JSON_TABLE source denial")
+	}
+	t.Log("JSON_TABLE, parameter binding, direct database scope and combined session modes passed")
 	const columns = "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME='items' AND COLUMN_NAME='label'"
 	expect("single", columns, "label", a)
 	expect("reader", columns, "label", a)
@@ -213,7 +231,7 @@ func TestLocalMySQL(t *testing.T) {
 		}
 	}
 	t.Log("default database, JOIN, isolation, read-only and reader checks passed")
-	// 同一个宽权限账号，DDL 配置只允许修改第一个库，且没有删除权限。
+	// The same broad account can only run DDL in the first database through this profile and lacks DELETE.
 	call("ddl", `CREATE TABLE profiles (
 		id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -246,6 +264,23 @@ func TestLocalMySQL(t *testing.T) {
 	expect("single", "SELECT label FROM profiles WHERE id=100000000", "sample")
 	call("both", "ALTER TABLE "+a+".profiles MODIFY label VARCHAR(100)", false)
 	t.Log("scoped DDL, index equivalence, auto-increment values and compound denials passed")
+	call("both", "CREATE TABLE "+a+".copied AS SELECT id FROM "+b+".items", false)
+	call("both", "RENAME TABLE "+a+".copied TO "+a+".renamed", false)
+	expect("single", "SELECT id FROM renamed", "1")
+	call("both", "CREATE TABLE "+a+".similar LIKE "+b+".items", false)
+	call("both", "ALTER TABLE "+a+".similar ADD FOREIGN KEY (id) REFERENCES "+b+".items(id)", false)
+	call("both", "CREATE TABLE "+a+".shards(id INT) PARTITION BY HASH(id) PARTITIONS 2", false)
+	for _, stmt := range []string{
+		"RENAME TABLE renamed TO " + b + ".moved",
+		"CREATE TABLE blocked LIKE " + b + ".items",
+		"ALTER TABLE renamed ADD FOREIGN KEY (id) REFERENCES " + b + ".items(id)",
+	} {
+		if msg := call("ddl", stmt, true); !strings.Contains(msg, "PERMISSION_DENIED") {
+			t.Fatal("expected DDL scope denial")
+		}
+	}
+	call("both", "DROP TABLE "+a+".renamed,"+a+".similar,"+a+".shards", false)
+	t.Log("table creation, rename, foreign key and partition checks passed")
 	value := "中文 O'Reilly; -- ? \\ 💡"
 	expect("single", "SELECT ?", value, value)
 	setup("create payloads", "CREATE TABLE "+a+".payloads (txt MEDIUMTEXT, bin MEDIUMBLOB)")
@@ -320,7 +355,7 @@ func TestLocalMySQL(t *testing.T) {
 		t.Log("partial write confirmed and reported as uncertain")
 	}
 
-	// 只缩短本次测试连接的空闲时限，用连接 ID 区分正常复用与断线后重连。
+	// Shorten only this session's idle timeout and compare connection IDs to distinguish reuse from reconnection.
 	db := pools["single"]
 	db.SetMaxOpenConns(1)
 	connectionID := func() uint64 {
@@ -350,7 +385,7 @@ func TestLocalMySQL(t *testing.T) {
 		testLostWriteReply(t, cfg.Clone(), both, admin)
 	})
 	t.Run("blockedWrite", func(t *testing.T) {
-		// 在独立事务内锁住测试行，保证写入在等待服务端执行期间超时。
+		// Lock the row in a separate transaction so the write times out during execution.
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		tx, err := admin.BeginTx(ctx, nil)
@@ -380,7 +415,7 @@ func TestLocalMySQL(t *testing.T) {
 	})
 }
 
-// 持续占用 SQL 调用名额，含 SDK 双端的编码、传输与解码开销。单独运行以便测量进程峰值。
+// Keep SQL slots busy including SDK encoding, transport and decoding. Run separately to measure peak memory.
 func testLocalLoad(t *testing.T, cs *mcp.ClientSession, db *profilePool, load string) {
 	query := "SELECT 1"
 	minBytes := 1
@@ -429,7 +464,7 @@ func testLocalLoad(t *testing.T, cs *mcp.ClientSession, db *profilePool, load st
 	}
 }
 
-// 会话预热后丢弃下一次服务器响应，模拟自动提交已完成、客户端没收到确认。
+// Drop the next reply after warmup to simulate a lost acknowledgment after autocommit.
 type lostReplyConn struct {
 	net.Conn
 	drop *atomic.Bool
@@ -490,7 +525,7 @@ func testLostWriteReply(t *testing.T, cfg *mysql.Config, p config.Profile, admin
 func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	// YAML 仅使用本轮临时只读账号。旧池只有一个连接，重载时切换到新池。
+	// Use the temporary reader in YAML. Reload replaces the original single-connection pool.
 	path := filepath.Join(t.TempDir(), "db.yaml")
 	body := "databases:\n  local: {host: 127.0.0.1, port: " + port + ", database: " + p.Database + ", user: " + p.User + ", password: '" + secret + "'}\n"
 	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
@@ -512,7 +547,7 @@ func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
 	input := statement{Profile: "local", Revision: &old, SQL: "SELECT label FROM items"}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := rt.execute(ctx, nil, input)
+		_, err := rt.execute(ctx, input)
 		done <- err
 	}()
 	for db.Stats().WaitCount == 0 {
@@ -535,7 +570,7 @@ func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
 		t.Fatal("borrowed connection interrupted")
 	}
 	input.Revision = &out.Revision
-	res, _, err := rt.execute(ctx, nil, input)
+	res, err := rt.execute(ctx, input)
 	if err != nil || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, p.Database) {
 		t.Fatal("new revision could not read expected database", err)
 	}

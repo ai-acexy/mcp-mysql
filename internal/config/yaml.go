@@ -13,8 +13,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// 将 YAML 字段映射到现有解析器，复用默认值、权限、路由与 HTTP 校验。
-// 仅在内存中转换，不修改进程环境。各组分别限制字段，防止拼写错误被忽略。
+// Map YAML fields to the existing parser to share defaults, permissions, routing and HTTP validation.
+// Keep the mapping in memory and reject unknown keys in each group without changing the process environment.
 var yamlFields = map[string]map[string]string{
 	"root":    {"transport": "TRANSPORT"},
 	"profile": {"host": "HOST", "port": "PORT", "database": "DATABASE", "defaultDatabase": "DEFAULT_DATABASE", "description": "DESCRIPTION", "user": "USER", "password": "PASSWORD"},

@@ -19,7 +19,7 @@ function compare(a, b) {
   return 0;
 }
 
-// 只接受预演生成的六个路径和固定顺序，清单不能指定任意本地文件。
+// Accept only the six expected archive paths in order. The manifest cannot select arbitrary local files.
 export function readArchives(tag, read = readFileSync) {
   const { name, version, optionalDependencies } = JSON.parse(read('npm/package.json', 'utf8'));
   assert.equal(name, '@acexy/mysql-mcp');
@@ -49,7 +49,7 @@ async function get(url, archive = false) {
   return res;
 }
 
-// 六包均已存在。只有成功读到包信息且缺少目标版本，才能判断为尚未上传。
+// All six packages already exist. Treat a version as unpublished only after a successful metadata lookup omits it.
 export async function inspect(pkg, request = get) {
   const { id, version, integrity, sha256 } = pkg;
   const meta = await (await request(registry + id.replace('/', '%2f'))).json();
@@ -79,7 +79,7 @@ function upload(pkg) {
 }
 
 export async function publish(archives, { check = inspect, send = upload, wait = sleep } = {}) {
-  // 先查全部六包，发现版本冲突时不得产生任何新发布。
+  // Check all six packages before publishing anything so a version conflict stops the entire batch.
   const states = new Map();
   for (const pkg of archives) states.set(pkg, await check(pkg));
   for (const batch of [archives.slice(0, -1), archives.slice(-1)]) {
@@ -91,7 +91,7 @@ export async function publish(archives, { check = inspect, send = upload, wait =
       if (state === 'missing') await send(pkg);
       pending.add(pkg);
     }
-    // 扫描期间只读轮询。所有平台制品均可下载且摘要匹配后才能发布启动包。
+    // Poll without writing during scanning. Publish the launcher only after all platform downloads match their digests.
     const deadline = Date.now() + 20 * 60_000;
     while (pending.size) {
       for (const pkg of pending) {

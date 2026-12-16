@@ -7,7 +7,7 @@
 <p align="center"><strong>English</strong> · <a href="README_zh.md">简体中文</a></p>
 
 [![npm version](https://img.shields.io/npm/v/@acexy/mysql-mcp.svg)](https://www.npmjs.com/package/@acexy/mysql-mcp)
-[![Package check](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml/badge.svg?branch=main)](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml)
+[![PR checks](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml/badge.svg?event=pull_request)](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml)
 [![M8ven Score](https://m8ven.ai/badge/mcp/ai-acexy-mcp-mysql-e2qpte?v=3467ac14e629787187377f05aaaaf06f)](https://m8ven.ai/mcp/ai-acexy-mcp-mysql-e2qpte?s=readme)
 
 **Connect one MCP server to multiple MySQL instances.** Choose which databases and SQL operations your assistant can use
@@ -21,9 +21,11 @@ in each environment.
   `reload_database` to add or remove connections, switch databases or change permissions in the same session.
 - **Multiple instances, one MCP server** — Manage 1–32 profiles in one configuration, each with its own account,
   connection pool and permissions.
-- **Database scope per profile** — Allow joins across selected databases and check database names referenced directly in
-  SQL.
+- **Database scope per profile** — Allow joins across selected databases within a single profile.
 - **Read-only by default** — Control SELECT, INSERT, UPDATE, DELETE and DDL independently for each profile.
+- **SQL preflight checks** — Before sending SQL to MySQL, the server uses the Vitess parser to identify direct
+  database references and required permissions. It rejects the entire statement if it cannot verify access.
+  For example, `INSERT … SELECT` requires both INSERT and SELECT. Nested queries must also stay within the allowed databases.
 - **Complex SQL, preserved as written** — Use joins, subqueries, CTEs and unions. The server executes approved SQL
   without splitting statements or appending `LIMIT`.
 - **Injection protection for bound values** — Pass values separately with `?` and `params` to preserve quotes,
@@ -32,6 +34,8 @@ in each environment.
   or [reach an SSH jump host through a proxy](asserts/configuration.md#proxy-and-ssh).
 - **Two transports** — Run over stdio by default or expose selected profiles over local Streamable HTTP with bearer
   authentication.
+
+> **New in 0.1.4** — Use `JSON_TABLE` and `JSON_VALUE` in queries against authorized databases.
 
 ### Example profiles
 
@@ -131,17 +135,14 @@ MCP_MYSQL_DEV_PASSWORD = "YOUR_DEV_PASSWORD"
 
 #### Claude Desktop and other JSON clients
 
-Merge this entry into `mcpServers`. Supply the password privately and keep real credentials out of version control.
+Merge the `mysql` entry below into `mcpServers`. Supply the password privately and keep real credentials out of version control.
 
 ```json
 {
   "mcpServers": {
     "mysql": {
       "command": "npx",
-      "args": [
-        "-y",
-        "@acexy/mysql-mcp"
-      ],
+      "args": ["-y", "@acexy/mysql-mcp"],
       "env": {
         "MCP_MYSQL_PROFILES": "dev",
         "MCP_MYSQL_DEV_HOST": "127.0.0.1",
@@ -208,7 +209,7 @@ order. Reuse the latest list and revision across queries and known profiles. Con
 Reload always probes again. If a reload response is lost, list profiles again to confirm the active revision.
 
 Check each profile’s `available` flag and optional `error` object (`layer`, `code`, `message`, `hint`). If `status` is
-`unknown`, the check was inconclusive. Check again later. A failed connection leaves the other profiles usable.
+`unknown`, `available: false` means the check was inconclusive. Check again later. A failed connection leaves the other profiles usable.
 
 ## License
 

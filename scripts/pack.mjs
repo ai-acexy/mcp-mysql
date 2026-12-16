@@ -7,7 +7,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const flag = process.argv[2];
 if (flag && flag !== '--only-wrapper') throw new Error('Usage: node scripts/pack.mjs [--only-wrapper]');
 const wrapper = JSON.parse(await readFile(join(root, 'npm/package.json'), 'utf8'));
-// 只在 npm 副本中展开相对链接，保留仓库内的本地导航。
+// Expand relative links only in the npm copy to preserve local repository navigation.
 const base = wrapper.homepage.split('#')[0] + '/blob/main/';
 const readme = (await readFile(join(root, 'README.md'), 'utf8'))
   .replace(/(href="|\]\()(?=README_zh\.md|asserts\/|LICENSE\))/g, '$1' + base);

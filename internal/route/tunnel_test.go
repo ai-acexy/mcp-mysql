@@ -35,7 +35,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-// 每个测试服务只处理一个连接，转发目标限定为测试预先指定的回环端点。
+// Each test service handles one connection and forwards only to the specified loopback endpoint.
 func listenOnce(t *testing.T, network, addr string, serve func(net.Conn)) string {
 	t.Helper()
 	ln, err := net.Listen(network, addr)
@@ -232,7 +232,7 @@ func testJump(t *testing.T, target, mode string, hits *atomic.Int32) *config.SSH
 		if err := ring.Add(agent.AddedKey{PrivateKey: key}); err != nil {
 			t.Fatal(err)
 		}
-		// 使用相对路径避免 macOS 的套接字路径长度限制。
+		// Keep the path relative to stay within the macOS socket path limit.
 		t.Chdir(dir)
 		sock := listenOnce(t, "unix", "agent.sock", func(c net.Conn) { agent.ServeAgent(ring, c) })
 		t.Setenv("SSH_AUTH_SOCK", sock)
@@ -259,7 +259,7 @@ func testJump(t *testing.T, target, mode string, hits *atomic.Int32) *config.SSH
 	return s
 }
 
-// 仅在隔离的测试子进程里信任 httptest 的回环证书，不更改系统信任库。
+// Trust the httptest loopback certificate only in the isolated subprocess. Leave system trust unchanged.
 func TestRouteMatrix(t *testing.T) {
 	if os.Getenv("ROUTE_TEST_CHILD") != "1" {
 		path, err := os.Executable()
@@ -323,7 +323,7 @@ func TestRouteMatrix(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer conn.Close()
-					// SSH 确认通道后才计数，完成数据往返可确保转发端已进入 relay。
+					// Count after SSH confirms the channel. A round trip ensures the forwarder has entered the relay.
 					check(t, conn)
 					if (proxyHits.Load() == 1) != (p.Proxy != nil) || (sshHits.Load() == 1) != jump {
 						t.Fatal("unexpected route")
@@ -375,7 +375,7 @@ func TestRouteMatrix(t *testing.T) {
 						t.Fatal("missing local MySQL settings")
 					}
 					cfg.Net, cfg.Addr, cfg.Logger = "tcp", target, &mysql.NopLogger{}
-					// 仅交付已建立的隧道，连接失败时禁止驱动改走直连。
+					// Return only established tunnels. Never let the driver fall back to a direct connection.
 					cfg.DialFunc = func(context.Context, string, string) (net.Conn, error) { return c, nil }
 					connector, err := mysql.NewConnector(cfg)
 					if err != nil {

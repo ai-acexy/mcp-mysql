@@ -49,7 +49,7 @@ var mysqlProblems = map[uint16]struct{ layer, code, hint string }{
 	3159: {"MYSQL", "MYSQL_TLS_FAILED", "server requires secure transport; enable verified MySQL TLS"},
 }
 
-// 只缓存和传输经过筛选的字段，禁止透传驱动、代理响应、地址或文件路径。
+// Cache and expose only sanitized fields. Keep driver errors, proxy responses, addresses and file paths private.
 type diagnostic struct {
 	Layer          string `json:"layer"`
 	Code           string `json:"code"`

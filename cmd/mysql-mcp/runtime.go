@@ -30,21 +30,27 @@ type databaseRuntime struct {
 }
 
 func newRuntime(spec config.Config) *databaseRuntime {
-	// 保留 52 位随机起点，为 JSON 安全整数范围内的递增留出余量。
+	// Start with 52 random bits to leave room for increments within the JSON safe integer range.
 	var seed [8]byte
 	rand.Read(seed[:])
 	initial := int(binary.BigEndian.Uint64(seed[:])>>12) + 1
 	rt := &databaseRuntime{spec: spec, dbs: map[string]*profilePool{}, poolErrors: map[string]*diagnostic{}, revision: initial}
 	rt.active, rt.expire = context.WithCancel(context.Background())
 	for name, p := range spec.Profiles {
-		// 可见范围以配置为准，单个连接池失败不能阻止注册和后续重载。
-		if db, err := pool(p); err == nil {
-			rt.dbs[name] = db
-		} else {
-			rt.poolErrors[name] = poolError(err)
-		}
+		rt.openPool(name, p)
 	}
 	return rt
+}
+
+// Keep a failed profile visible during startup and reload without using an old pool.
+func (rt *databaseRuntime) openPool(name string, p config.Profile) *profilePool {
+	db, err := pool(p)
+	if err != nil {
+		rt.poolErrors[name] = poolError(err)
+		return nil
+	}
+	rt.dbs[name] = db
+	return db
 }
 
 func (rt *databaseRuntime) unavailable(name string) *diagnostic {
@@ -98,7 +104,7 @@ var errProbeTimeout = errors.New("profile probe timeout")
 var errListTimeout = errors.New("profile list timeout")
 var probePending = problem("POOL", "PROBE_TIMEOUT", "The list deadline expired. Health is unknown.", "Check again later or verify the profile directly.")
 
-// 只探测已经按 HTTP 范围和权限筛选的连接。每个池单独计时，按别名稳定返回。
+// Probe only profiles visible under HTTP scope and permissions. Time pools independently and return them in alias order.
 func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profileList {
 	spec := rt.spec
 	if !force {
@@ -160,7 +166,7 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 	if err := ctx.Err(); err != nil {
 		return reloadResult{}, err
 	}
-	// 只有重载会写入配置。先准备候选池，切换前不影响旧配置上的查询。
+	// Only reload writes configuration. Prepare replacement pools while queries continue on the old configuration.
 	if rt.dbs == nil {
 		return reloadResult{}, problem("CONFIG", "RELOAD_FAILED", "Server is stopping.", "Reconnect before continuing.")
 	}
@@ -192,20 +198,16 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 		default:
 			out.Unchanged = append(out.Unchanged, name)
 		}
-		// 文件内容可能已轮换，即使路径不变也要重新加载证书和密钥。
+		// Reload certificates and keys even when their paths are unchanged because the files may have rotated.
 		if same && rt.dbs[name] != nil && p.CAFile == "" && p.SSH == nil {
 			next[name] = rt.dbs[name]
 			continue
 		}
-		db, err := pool(p)
-		if err != nil {
-			candidate.poolErrors[name] = poolError(err)
-			continue
+		if db := candidate.openPool(name, p); db != nil {
+			created = append(created, db)
 		}
-		created = append(created, db)
-		next[name] = db
 	}
-	// 在写锁外探测候选池，失败的别名不能回退到旧权限或旧凭据。
+	// Probe candidates outside the write lock. Never fall back to old permissions or credentials after failure.
 	out.profileList = candidate.probeProfiles(ctx, true)
 	out.ConnectionVerified = true
 	for _, info := range out.Profiles {
@@ -214,7 +216,7 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 			break
 		}
 	}
-	// 原子切换后新请求直接使用新配置。等待连接的请求失效，已进入执行阶段的专用连接仍可完成。
+	// Swap atomically, invalidating queued requests while allowing active queries to finish.
 	rt.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		rt.mu.Unlock()
@@ -235,7 +237,7 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 
 	created = nil
 	rt.mu.Unlock()
-	// DB.Close 阻止新借用，已借出的连接由 database/sql 在归还时回收。
+	// DB.Close prevents new checkouts. The pool releases borrowed connections when callers return them.
 	var retired []*profilePool
 	for name, db := range old {
 		if next[name] != db {
@@ -255,22 +257,22 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 	return out, nil
 }
 
-func (rt *databaseRuntime) execute(ctx context.Context, _ *mcp.CallToolRequest, input statement) (*mcp.CallToolResult, any, error) {
+func (rt *databaseRuntime) execute(ctx context.Context, input statement) (*mcp.CallToolResult, error) {
 	rt.mu.RLock()
 	p, ok := rt.spec.Profiles[input.Profile]
 	if !ok {
 		rt.mu.RUnlock()
-		return nil, nil, problem("POLICY", "PERMISSION_DENIED", "Profile unavailable or access denied.", "Stop and report the denied target.")
+		return nil, problem("POLICY", "PERMISSION_DENIED", "Profile unavailable or access denied.", "Stop and report the denied target.")
 	}
 	if input.Revision != nil && *input.Revision != rt.revision {
 		rt.mu.RUnlock()
-		return nil, nil, configurationChanged
+		return nil, configurationChanged
 	}
 	db := rt.dbs[input.Profile]
 	if db == nil {
 		err := rt.unavailable(input.Profile)
 		rt.mu.RUnlock()
-		return nil, nil, err
+		return nil, err
 	}
 	target := queryTarget{pool: db, active: rt.active}
 	rt.mu.RUnlock()
@@ -280,22 +282,52 @@ func (rt *databaseRuntime) execute(ctx context.Context, _ *mcp.CallToolRequest, 
 func newServer(rt *databaseRuntime) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "mysql-mcp", Version: version}, nil)
 	s.AddReceivingMiddleware(limitToolCalls)
-	mcp.AddTool(s, &mcp.Tool{Name: "list_database_profiles", Description: "Check authorized profiles, databases, permissions and revision on first use, after connection errors or CONFIGURATION_CHANGED, or when asked for status. Reuse the list between queries. Status may be cached for 30 seconds. Ping checks connectivity only. Unknown status is inconclusive. Check error.layer, code and hint.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, profileList, error) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_database_profiles",
+		Description: "Check authorized profiles, databases, permissions and revision on first use, after connection errors or CONFIGURATION_CHANGED, or when asked for status. Reuse the list between queries. Status may be cached for 30 seconds. Ping checks connectivity only. Unknown status is inconclusive. Check error.layer, code and hint.",
+		// Only operator-configured profiles can be contacted, including during health checks.
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: new(false),
+			IdempotentHint:  true,
+			OpenWorldHint:   new(false),
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, profileList, error) {
 		out := rt.list(ctx)
 		if err := ctx.Err(); err != nil {
 			return toolFailure(err), profileList{}, nil
 		}
 		return nil, out, nil
 	})
-	mcp.AddTool(s, &mcp.Tool{Name: "sql_execute", Description: "Execute one MySQL statement. Use the exact profiles[].name and top-level revision from the latest list or reload. Revision is required for writes and DDL. Limit exploratory reads. Bind dynamic or untrusted values with ? and params. Returns columns, rows and truncated for queries, or affectedRows and optional lastInsertId for writes. Reads may reconnect once on connection failure. Never retry uncertain writes automatically."}, func(ctx context.Context, req *mcp.CallToolRequest, input statement) (*mcp.CallToolResult, any, error) {
-		res, out, err := rt.execute(ctx, req, input)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "sql_execute",
+		Description: "Execute one MySQL statement. Use the exact profiles[].name and top-level revision from the latest list or reload. Revision is required for writes and DDL. Limit exploratory reads. Bind dynamic or untrusted values with ? and params. Returns columns, rows and truncated for queries, or affectedRows and optional lastInsertId for writes. Reads may reconnect once on connection failure. Never retry uncertain writes automatically.",
+		// The same tool handles reads, writes and DDL, even when the current profiles are read-only.
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    false,
+			DestructiveHint: new(true),
+			IdempotentHint:  false,
+			OpenWorldHint:   new(false),
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input statement) (*mcp.CallToolResult, any, error) {
+		res, err := rt.execute(ctx, input)
 		if err != nil {
 			return toolFailure(err), nil, nil
 		}
-		return res, out, nil
+		return res, nil, nil
 	})
 	if rt.spec.YAMLPath != "" {
-		mcp.AddTool(s, &mcp.Tool{Name: "reload_database", Description: "Hot-reload database profiles from YAML only on user request, without restarting the agent. This may add, remove or update profiles and rebuild connections. Returns changes, the full authorized list with fresh status, and a new revision. If the response is lost, list profiles to confirm the active revision."}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, reloadResult, error) {
+		mcp.AddTool(s, &mcp.Tool{
+			Name:        "reload_database",
+			Description: "Hot-reload database profiles from YAML only on user request, without restarting the agent. This may add, remove or update profiles and rebuild connections. Returns changes, the full authorized list with fresh status, and a new revision. If the response is lost, list profiles to confirm the active revision.",
+			// Reload can revoke access and advances the revision even if the file is unchanged.
+			Annotations: &mcp.ToolAnnotations{
+				ReadOnlyHint:    false,
+				DestructiveHint: new(true),
+				IdempotentHint:  false,
+				OpenWorldHint:   new(false),
+			},
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, reloadResult, error) {
 			out, err := rt.reload(ctx)
 			if err != nil {
 				return toolFailure(err), reloadResult{}, nil

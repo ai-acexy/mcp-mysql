@@ -4,12 +4,14 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { npmCommand } from './npm-command.mjs';
 
-// 在仓库根目录运行。只预演发布，输出按发布顺序排列的制品和摘要。
+// A manual rehearsal may use a version that already exists on npm.
+const archivesOnly = process.argv[2] === '--archives-only';
+assert(process.argv.length <= 3, 'Usage: node scripts/check-release.mjs [vX.Y.Z | --archives-only]');
 const pkg = JSON.parse(readFileSync('npm/package.json', 'utf8'));
 const { name, version, optionalDependencies } = pkg;
 assert.equal(name, '@acexy/mysql-mcp');
 assert.match(version, /^\d+\.\d+\.\d+$/);
-if (process.argv[2]) assert.equal(process.argv[2], 'v' + version, 'tag differs from package version');
+if (!archivesOnly && process.argv[2] !== undefined) assert.equal(process.argv[2], 'v' + version, 'tag differs from package version');
 const targets = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64'];
 assert.deepEqual(Object.keys(optionalDependencies).sort(), targets.map(t => name + '-' + t));
 const registry = 'https://registry.npmjs.org/';
@@ -53,10 +55,11 @@ for (const target of [...targets, 'wrapper']) {
     assert.match(readme, /automatically as an optional dependency/);
     assert.doesNotMatch(readme, /MCP_MYSQL_|## Highlights/);
   }
-  const report = JSON.parse(execFileSync(...npmCommand('npm', ['publish', file, '--dry-run',
-    '--ignore-scripts', '--json', '--access=public', '--registry=' + registry]), { encoding: 'utf8' }));
-  // npm 的预演结果可能按包名分组，也可能直接返回单包信息。
-  const result = report[id] ?? report;
+  const args = archivesOnly ? ['pack', file, '--offline'] : ['publish', file, '--access=public', '--registry=' + registry];
+  const report = JSON.parse(execFileSync(...npmCommand('npm', [...args, '--dry-run', '--ignore-scripts', '--json']),
+    { encoding: 'utf8' }));
+  // pack reports an array. publish may group results by package name.
+  const result = archivesOnly ? report[0] : report[id] ?? report;
   assert.equal(result.id, id + '@' + version);
   const bin = wrapper ? 'bin.cjs' : target === 'win32-x64' ? 'bin/mysql-mcp.exe' : 'bin/mysql-mcp';
   assert.deepEqual(result.files.map(f => f.path).sort(), [bin, 'LICENSE', 'README.md', 'package.json'].sort());

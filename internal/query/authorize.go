@@ -4,13 +4,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
-	"github.com/pingcap/tidb/pkg/parser"
-	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/parser/mysql"
-	driver "github.com/pingcap/tidb/pkg/parser/test_driver"
+	ast "vitess.io/vitess/go/vt/sqlparser"
 )
 
 type Plan struct {
@@ -32,7 +28,7 @@ func missing(operation string) *Rejection {
 	return &Rejection{"PERMISSION_DENIED", "This statement requires " + operation + " permission on the selected profile. Stop and report the missing permission."}
 }
 
-// 只提前拒绝不依赖会话模式的明确错误。注释、CTE、复合权限等仍由完整 AST 授权。
+// Reject only mode-independent errors early. The full AST covers comments, CTEs and compound permissions.
 func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
 	if !validSQLText(sql) {
 		return unsupported("Check SQL text length, UTF-8 encoding and NUL bytes.")
@@ -61,7 +57,7 @@ func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
 		if !p.Allow.Update {
 			return missing("UPDATE")
 		}
-	case "CREATE", "DROP", "ALTER", "TRUNCATE":
+	case "CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME":
 		if !p.Allow.DDL {
 			return missing("DDL")
 		}
@@ -74,158 +70,192 @@ func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
 	return nil
 }
 
-var parsers = sync.Pool{New: func() any { return parser.New() }}
-
-func Check(sql, modes string) error {
-	_, err := Authorize(sql, modes, config.Profile{Database: "default", Databases: []string{"default"}, Allow: config.Permissions{Select: true}})
-	return err
-}
+// The parser holds fixed dialect settings. Each call gets its own tokenizer.
+var parser, parserErr = ast.New(ast.Options{MySQLServerVersion: "8.4.0"})
 
 func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, error) {
-	if err := preflight(sql, modes); err != nil {
+	input, markers, err := parserInput(sql, modes)
+	if err != nil {
 		return Plan{}, unsupported(err.Error())
 	}
-	mode, err := mysql.GetSQLMode(mysql.FormatSQLModeStr(modes))
-	if err != nil {
-		return Plan{}, unsupported("The MCP parser does not support the session SQL mode.")
+	if parserErr != nil {
+		return Plan{}, unsupported("MCP SQL parser unavailable.")
 	}
-	// 每次独占解析器，遍历完成后才重置并归还。
-	parser := parsers.Get().(*parser.Parser)
-
-	parser.SetSQLMode(mode)
-	stmts, warnings, err := parser.ParseSQL(sql)
-	// 解析器的诊断可能含 SQL 原文，只提取固定格式中的行列号。
+	stmt, err := parser.ParseStrictDDL(input)
 	if err != nil {
-		var line, column int
-		if _, scanErr := fmt.Sscanf(err.Error(), "line %d column %d", &line, &column); scanErr == nil && line > 0 && column >= 0 {
-			return Plan{}, unsupported(fmt.Sprintf("The MCP parser could not parse the statement at line %d, column %d.", line, column))
+		// Diagnostics can contain SQL, and normalized offsets may differ from the original.
+		if pos, ok := err.(ast.PositionedErr); ok && input == sql && pos.Pos > 0 && pos.Pos <= len(sql)+1 {
+			prefix := sql[:pos.Pos-1]
+			return Plan{}, unsupported(fmt.Sprintf("The MCP parser could not parse the statement at line %d, column %d.", 1+strings.Count(prefix, "\n"), len(prefix)-strings.LastIndexByte(prefix, '\n')))
 		}
 		return Plan{}, unsupported("The MCP parser could not parse the statement in the session SQL mode.")
 	}
-	if len(stmts) != 1 {
-		return Plan{}, unsupported("Supply exactly one SQL statement.")
-	}
-	// 大语句或解析错误不复用。清空 AST 引用和输入文本后再归还。
-	if len(sql) <= 4096 {
-		defer func() {
-			clear(stmts)
-			parser.Reset()
-			_, _, _ = parser.ParseSQL("")
-			parsers.Put(parser)
-		}()
-	}
-	v := &visitor{profile: p, metadata: metadataSource(stmts[0])}
-	a := p.Allow
-	switch n := stmts[0].(type) {
-	case *ast.SelectStmt, *ast.SetOprStmt, *ast.ShowStmt:
-		// 顶层和嵌套查询在同一次遍历中校验。
-	case *ast.ExplainStmt:
-		v.require(!n.Analyze && !n.Explore)
-		switch n.Stmt.(type) {
-		case *ast.SelectStmt, *ast.SetOprStmt, *ast.ShowStmt:
-		default:
-			return Plan{}, unsupported("MCP does not support this EXPLAIN target.")
-		}
-	case *ast.InsertStmt:
-		v.plan.Write = true
-		v.permission(a.Insert, "INSERT")
-		if n.IsReplace {
-			v.permission(a.Delete, "DELETE")
-		}
-		if len(n.OnDuplicate) != 0 {
-			v.permission(a.Update, "UPDATE")
-		}
-		if n.Select != nil {
-			v.permission(a.Select, "SELECT")
-		}
-		v.require(len(n.Returning) == 0)
-	case *ast.UpdateStmt:
-		v.plan.Write = true
-		v.permission(a.Update, "UPDATE")
-		if n.MultipleTable {
-			v.permission(a.Select, "SELECT")
-		}
-		v.require(len(n.Returning) == 0)
-	case *ast.DeleteStmt:
-		v.plan.Write = true
-		v.permission(a.Delete, "DELETE")
-		if n.IsMultiTable {
-			v.permission(a.Select, "SELECT")
-		}
-		v.require(len(n.Returning) == 0)
-	case ast.DDLNode:
-		v.plan.DDL = true
-		if !a.DDL {
-			return Plan{}, missing("DDL")
-		}
-		ddl := ddlPolicy{warnings: warnings}
-		if err := ddl.check(n); err != nil {
-			return Plan{}, err
-		}
-		if ddl.needsDelete && !a.Delete {
-			return Plan{}, missing("DELETE")
-		}
-		warnings = ddl.warnings
-	default:
-		return Plan{}, unsupported("MCP does not support this statement type.")
-	}
-	if len(warnings) != 0 {
-		return Plan{}, unsupported("An MCP parser warning prevented execution. Check for unsupported syntax or options.")
-	}
-	_, ok := stmts[0].Accept(v)
-	if v.rejection != nil {
-		return Plan{}, v.rejection
-	}
-	if !ok {
-		return Plan{}, denied
-	}
-	if v.markers != len(params) {
+	if markers != len(params) {
 		return Plan{}, &Rejection{"INVALID_PARAMS", "Supply one string parameter per placeholder in SQL order."}
 	}
-	if v.metadata != nil {
-		if err := v.metadata.validate(p, params); err != nil {
+	a := authorization{databases: p.Databases, metadata: metadataSource(stmt)}
+	if err := a.statement(stmt); err != nil {
+		return Plan{}, err
+	}
+	if err := ast.Walk(a.visit, stmt); err != nil {
+		return Plan{}, err
+	}
+	if err := a.permissions(p.Allow); err != nil {
+		return Plan{}, err
+	}
+	if a.metadata != nil {
+		if err := a.metadata.validate(p, params); err != nil {
 			return Plan{}, err
 		}
 	}
-	if v.plan.Write && !v.hasTable {
-		return Plan{}, denied
-	}
-	return v.plan, nil
+	return a.plan, nil
 }
 
-type visitor struct {
-	markers   int
+// The top-level statement determines execution. Combine permissions across all operations and read sources.
+type authorization struct {
+	databases []string
 	metadata  *metadataQuery
-	profile   config.Profile
 	plan      Plan
-	rejection *Rejection
-	hasTable  bool
-	ctes      []string
-	scopes    []int
+	need      config.Permissions
 }
 
-func (v *visitor) permission(allowed bool, operation string) {
-	if !allowed && v.rejection == nil {
-		v.rejection = missing(operation)
+func (a *authorization) permissions(allow config.Permissions) error {
+	switch {
+	case a.need.DDL && !allow.DDL:
+		return missing("DDL")
+	case a.need.Insert && !allow.Insert:
+		return missing("INSERT")
+	case a.need.Update && !allow.Update:
+		return missing("UPDATE")
+	case a.need.Delete && !allow.Delete:
+		return missing("DELETE")
+	case a.need.Select && !allow.Select:
+		return missing("SELECT")
 	}
+	return nil
 }
 
-func (v *visitor) require(ok bool) {
-	if !ok && v.rejection == nil {
-		v.rejection = denied
+func (a *authorization) statement(stmt ast.Statement) error {
+	switch n := stmt.(type) {
+	case *ast.Select, *ast.Union, *ast.Show, *ast.ExplainTab:
+		a.need.Select = true
+	case *ast.ExplainStmt:
+		if n.Type == ast.AnalyzeType {
+			return denied
+		}
+		switch n.Statement.(type) {
+		case *ast.Select, *ast.Union, *ast.Show:
+			a.need.Select = true
+		default:
+			return unsupported("MCP does not support this EXPLAIN target.")
+		}
+	case *ast.Insert:
+		a.plan.Write = true
+		a.need.Insert = true
+		a.need.Delete = n.Action == ast.ReplaceAct
+		a.need.Update = len(n.OnDup) > 0
+	case *ast.Update:
+		a.plan.Write = true
+		a.need.Update = true
+		a.need.Select = len(n.TableExprs) > 1
+	case *ast.Delete:
+		a.plan.Write = true
+		a.need.Delete = true
+		a.need.Select = len(n.TableExprs) > 1 || len(n.Targets) > 0
+	case ast.DDLStatement:
+		a.plan.DDL = true
+		a.need.DDL = true
+		return a.ddl(n)
+	default:
+		return unsupported("MCP does not support this statement type.")
 	}
+	return nil
 }
 
-func (v *visitor) schema(db string) { v.require(db == "" || slices.Contains(v.profile.Databases, db)) }
-
-func (v *visitor) table(t *ast.TableName) {
-	v.schema(t.Schema.O)
-	if v.plan.Write && (t.Schema.O != "" || !slices.Contains(v.ctes, t.Name.O)) {
-		v.hasTable = true
+func (a *authorization) schema(db string) error {
+	if db != "" && !slices.Contains(a.databases, db) {
+		return denied
 	}
+	return nil
 }
 
-// 只接受已审查的内置函数；带库前缀的函数一律按例程处理。
+func (a *authorization) visit(node ast.SQLNode) (bool, error) {
+	switch n := node.(type) {
+	case *ast.ShowBasic:
+		switch n.Command {
+		case ast.Table, ast.TableStatus, ast.Column, ast.Index:
+			return true, a.schema(n.DbName.String())
+		default:
+			return false, denied
+		}
+	case *ast.ShowCreate:
+		if n.Command != ast.CreateTbl {
+			return false, denied
+		}
+	case *ast.Show:
+		switch n.Internal.(type) {
+		case *ast.ShowBasic, *ast.ShowCreate:
+		default:
+			return false, denied
+		}
+	case *ast.Select:
+		if n.Lock != ast.NoLock || n.Into != nil {
+			return false, denied
+		}
+		a.need.Select = true
+	case *ast.Union:
+		if n.Lock != ast.NoLock || n.Into != nil {
+			return false, denied
+		}
+		a.need.Select = true
+	case *ast.Subquery, *ast.DerivedTable:
+		if a.metadata != nil {
+			return false, denied
+		}
+	case *ast.JoinTableExpr:
+		if a.plan.Write {
+			a.need.Select = true
+		}
+	case *ast.AliasedTableExpr:
+		// Only the sole top-level metadata source gets special handling. Still visit columns and filters.
+		if a.metadata != nil && n == a.metadata.source {
+			return false, nil
+		}
+	case ast.TableName:
+		// Vitess uses TableName for table references, column qualifiers and wildcards.
+		return true, a.schema(n.Qualifier.String())
+	case *ast.FuncExpr:
+		if !n.Qualifier.IsEmpty() || !safeFunction(n.Name.String()) {
+			return false, &Rejection{"PERMISSION_DENIED", "Only approved built-in SQL functions without a database prefix are allowed."}
+		}
+	case *ast.Variable, *ast.AssignmentExpr, *ast.LockingFunc, *ast.GTIDFuncExpr, *ast.PerformanceSchemaFuncExpr, *ast.Nextval, *ast.SelectInto:
+		return false, denied
+	case *ast.JtColumnDefinition:
+		// Vitess skips column definitions when walking table functions.
+		if col := n.JtPath; col != nil {
+			if err := ast.Walk(a.visit, col.Path, col.EmptyOnResponse, col.ErrorOnResponse); err != nil {
+				return false, err
+			}
+		}
+		if nested := n.JtNestedPath; nested != nil {
+			if err := ast.Walk(a.visit, nested.Path); err != nil {
+				return false, err
+			}
+			for _, col := range nested.Columns {
+				if err := ast.Walk(a.visit, col); err != nil {
+					return false, err
+				}
+			}
+		}
+	default:
+		if a.plan.DDL {
+			return true, a.ddlNode(node)
+		}
+	}
+	return true, nil
+}
+
+// Allow only reviewed built-ins. Treat schema-qualified calls as routines.
 func safeFunction(name string) bool {
 	switch systemName(name) {
 	case "DATABASE", "VALUES", "COUNT", "SUM", "MIN", "MAX", "AVG", "GROUP_CONCAT",
@@ -256,80 +286,4 @@ func safeFunction(name string) bool {
 		return true
 	}
 	return false
-}
-
-func (v *visitor) Enter(node ast.Node) (ast.Node, bool) {
-	switch n := node.(type) {
-	case *ast.ShowStmt:
-		v.permission(v.profile.Allow.Select, "SELECT")
-		switch n.Tp {
-		case ast.ShowTables, ast.ShowTableStatus, ast.ShowColumns, ast.ShowIndex, ast.ShowCreateTable:
-			// 表名、过滤条件和参数由同一次遍历检查。
-			v.schema(n.DBName)
-		default:
-			v.require(false)
-		}
-	case *ast.SelectStmt:
-		v.permission(v.profile.Allow.Select, "SELECT")
-		v.require(v.metadata == nil || len(v.scopes) == 0)
-		v.require(n.LockInfo == nil && n.SelectIntoOpt == nil && len(n.TableHints) == 0)
-		v.scopes = append(v.scopes, len(v.ctes))
-	case *ast.SetOprStmt:
-		v.permission(v.profile.Allow.Select, "SELECT")
-		v.scopes = append(v.scopes, len(v.ctes))
-	case *ast.CommonTableExpression:
-		if n.IsRecursive {
-			v.ctes = append(v.ctes, n.Name.O)
-		}
-	case *driver.ParamMarkerExpr:
-		v.markers++
-		if v.metadata != nil {
-			v.metadata.offsets = append(v.metadata.offsets, n.Offset)
-		}
-	case *ast.TableName:
-		if v.metadata == nil {
-			v.table(n)
-		} else {
-			v.require(n == v.metadata.table)
-		}
-	case *ast.ColumnName:
-		v.schema(n.Schema.O)
-	case *ast.WildCardField:
-		v.schema(n.Schema.O)
-	case *ast.FuncCallExpr:
-		if n.Schema.O != "" || !safeFunction(n.FnName.O) {
-			v.rejection = &Rejection{"PERMISSION_DENIED", "Only approved built-in SQL functions without a database prefix are allowed."}
-		}
-	case *ast.VariableExpr, *ast.ReferenceDef, *ast.TableOptimizerHint:
-		v.require(false)
-	case *ast.ColumnDef:
-		for _, opt := range n.Options {
-			v.require(opt.Refer == nil && opt.Tp != ast.ColumnOptionReference)
-		}
-	case *ast.Constraint:
-		v.require(n.Refer == nil && n.Tp != ast.ConstraintForeignKey && n.Tp != ast.ConstraintVector && n.Tp != ast.ConstraintColumnar)
-	case *ast.IndexOption:
-		v.require(n.FullTextParser == nil && n.ParserName.O == "" && n.SecondaryEngineAttr == "" && n.SplitOpt == nil && n.Condition == nil)
-	case *ast.Join:
-		if v.plan.Write && n.Right != nil {
-			v.permission(v.profile.Allow.Select, "SELECT")
-		}
-	}
-	return node, v.rejection != nil
-}
-func (v *visitor) Leave(node ast.Node) (ast.Node, bool) {
-	switch n := node.(type) {
-	case *ast.CommonTableExpression:
-		if !n.IsRecursive {
-			v.ctes = append(v.ctes, n.Name.O)
-		}
-	case *ast.SelectStmt, *ast.SetOprStmt:
-		if len(v.scopes) == 0 {
-			return node, false
-		}
-		last := len(v.scopes) - 1
-		v.ctes = v.ctes[:v.scopes[last]]
-		v.scopes = v.scopes[:last]
-	}
-	return node, v.rejection == nil
 }

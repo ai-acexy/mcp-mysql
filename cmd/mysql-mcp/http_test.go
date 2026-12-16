@@ -72,6 +72,51 @@ func toolPost(ctx context.Context, url, body string) *http.Request {
 	return req
 }
 
+func TestToolAnnotations(t *testing.T) {
+	// Inspect the wire JSON because decoding into SDK booleans can hide missing fields.
+	for _, path := range []string{"", "profiles.yaml"} {
+		s := newServer(&databaseRuntime{spec: config.Config{YAMLPath: path}})
+		handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s },
+			&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+		req := toolPost(t.Context(), "http://127.0.0.1/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var response struct {
+			Result struct {
+				Tools []struct {
+					Name        string
+					Annotations map[string]any
+				}
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("tools/list status %d: %v", w.Code, err)
+		}
+		want := map[string]bool{"list_database_profiles": true, "sql_execute": false}
+		if path != "" {
+			want["reload_database"] = false
+		}
+		for _, tool := range response.Result.Tools {
+			readOnly, ok := want[tool.Name]
+			if !ok {
+				t.Fatalf("unexpected tool %q", tool.Name)
+			}
+			delete(want, tool.Name)
+			for key, value := range map[string]bool{
+				"readOnlyHint": readOnly, "destructiveHint": !readOnly,
+				"idempotentHint": readOnly, "openWorldHint": false,
+			} {
+				if got := tool.Annotations[key]; got != value {
+					t.Errorf("%s.%s = %v, want %v", tool.Name, key, got, value)
+				}
+			}
+		}
+		if len(want) != 0 {
+			t.Errorf("missing tools: %v", want)
+		}
+	}
+}
+
 func TestHTTPBodyLimit(t *testing.T) {
 	h := &config.HTTP{Address: "127.0.0.1:8080", Path: "/mcp", Token: "placeholder"}
 	handler := httpHandler(newServer(&databaseRuntime{}), h)
@@ -124,7 +169,7 @@ func TestHTTPDisconnect(t *testing.T) {
 	}
 }
 
-func TestTools(t *testing.T) {
+func TestProfileAccess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	spec := config.Config{Profiles: map[string]config.Profile{
@@ -144,27 +189,6 @@ func TestTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cs.Close()
-	result, err := cs.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Tools) != 2 {
-		t.Fatal(len(result.Tools))
-	}
-	for _, tool := range result.Tools {
-		switch tool.Name {
-		case "list_database_profiles":
-			if !tool.Annotations.ReadOnlyHint {
-				t.Error(tool.Name)
-			}
-		case "sql_execute":
-			if tool.Annotations != nil && tool.Annotations.ReadOnlyHint {
-				t.Error(tool.Name)
-			}
-		default:
-			t.Error(tool.Name)
-		}
-	}
 	data := callMCP(t, cs, "list_database_profiles", map[string]any{}, false)
 	var profiles profileList
 	if json.Unmarshal([]byte(data), &profiles) != nil || len(profiles.Profiles) != 2 || profiles.Profiles[0].Permissions[0] != "INSERT" || profiles.Profiles[1].Databases[1] != "b" || profiles.ReloadSupported {

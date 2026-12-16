@@ -12,7 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-// 仅在物理连接第一次执行 SQL 时检查。工具禁止 USE、SET 以及修改会话的语句。
+// Check each physical connection once. Tools reject USE, SET and other session changes.
 func sessionMode(ctx context.Context, conn *sql.Conn, database string) (string, error) {
 	var mode string
 	var initialized bool
@@ -59,7 +59,7 @@ func mutate(ctx context.Context, conn *sql.Conn, statement string, values []any)
 			err = ctx.Err()
 		}
 		d := databaseError("write", err)
-		// 明确的解析或授权失败没有执行用户写入。其他服务端错误可能发生在部分写入之后。
+		// Syntax and authorization failures precede writes. Other errors may follow a partial write.
 		switch d.MySQLCode {
 		case 1064, 1142, 1143:
 			return nil, d
@@ -76,7 +76,7 @@ func mutate(ctx context.Context, conn *sql.Conn, statement string, values []any)
 	}
 	out := map[string]string{"affectedRows": fmt.Sprint(rows)}
 	if id, err := r.LastInsertId(); err == nil && id != 0 {
-		// 驱动将 MySQL OK 包的 uint64 原样转换为 int64，按原位模式恢复。
+		// Recover the original unsigned bits from the driver's signed conversion of the MySQL OK packet.
 		out["lastInsertId"] = strconv.FormatUint(uint64(id), 10)
 	}
 	return json.Marshal(out)

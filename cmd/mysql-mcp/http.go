@@ -18,7 +18,7 @@ const (
 
 type httpRequestKey struct{}
 
-// 只约束单次输出，避免等待 SQL 或流式消息时耗尽固定的总写入时限。
+// Limit each write separately so SQL and streaming waits do not consume the write budget.
 type streamWriter struct{ http.ResponseWriter }
 
 func (w streamWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -70,10 +70,10 @@ func protected(h *config.HTTP, next http.Handler) http.Handler {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBody)
-		// 旧协议的 SDK 会剥离取消信号。无状态模式下工具调用只属于本次 POST。
+		// Older SDK protocols detach cancellation. In stateless mode this POST owns the call.
 		r = r.WithContext(context.WithValue(r.Context(), httpRequestKey{}, r.Context()))
 		stream := streamWriter{w}
-		defer stream.arm() // 覆盖 net/http 在处理函数返回后的最终刷新。
+		defer stream.arm() // Cover the final net/http flush after the handler returns.
 		next.ServeHTTP(stream, r)
 	})
 }

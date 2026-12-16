@@ -9,6 +9,7 @@ import (
 func space(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
 }
+
 func word(c byte) bool {
 	return c > 127 || c == '_' || c == '$' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
@@ -17,23 +18,36 @@ func validSQLText(sql string) bool {
 	return len(sql) > 0 && len(sql) <= 64<<10 && utf8.ValidString(sql) && strings.IndexByte(sql, 0) < 0
 }
 
-// 词法预检只约束输入形式，语义授权由语法树负责。
-func preflight(sql, modes string) error {
+// Normalize only the parser input. Count placeholders in the original SQL and execute it unchanged.
+func parserInput(sql, modes string) (string, int, error) {
 	if !validSQLText(sql) {
-		return errors.New("SQL must be nonempty UTF-8 of at most 64 KiB without NUL bytes")
+		return "", 0, errors.New("SQL must be nonempty UTF-8 of at most 64 KiB without NUL bytes")
 	}
-	noBackslash, ansi := false, false
+	var noBackslash, ansi, pipes, highNot bool
 	for _, mode := range strings.Split(modes, ",") {
 		switch strings.TrimSpace(strings.ToUpper(mode)) {
 		case "NO_BACKSLASH_ESCAPES":
 			noBackslash = true
-		case "ANSI_QUOTES", "ANSI":
+		case "ANSI", "ANSI_QUOTES":
 			ansi = true
+			pipes = pipes || strings.EqualFold(strings.TrimSpace(mode), "ANSI")
+		case "PIPES_AS_CONCAT":
+			pipes = true
+		case "HIGH_NOT_PRECEDENCE":
+			highNot = true
+		case "", "REAL_AS_FLOAT", "IGNORE_SPACE", "ONLY_FULL_GROUP_BY", "NO_UNSIGNED_SUBTRACTION",
+			"NO_DIR_IN_CREATE", "NO_AUTO_VALUE_ON_ZERO", "STRICT_TRANS_TABLES", "STRICT_ALL_TABLES",
+			"NO_ZERO_IN_DATE", "NO_ZERO_DATE", "ALLOW_INVALID_DATES", "ERROR_FOR_DIVISION_BY_ZERO",
+			"TRADITIONAL", "NO_ENGINE_SUBSTITUTION", "PAD_CHAR_TO_FULL_LENGTH", "TIME_TRUNCATE_FRACTIONAL":
+		default:
+			return "", 0, errors.New("unsupported session SQL mode")
 		}
 	}
-	// 只需记住上一个有效词，空白和注释不会打断相邻关键字。
+	// Track the previous token across whitespace and comments.
 	var prev string
-	depth, ended := 0, false
+	var normalized strings.Builder
+	var copied, markers int
+	depth, end := 0, len(sql)
 	for i := 0; i < len(sql); {
 		c := sql[i]
 		if space(c) {
@@ -49,27 +63,29 @@ func preflight(sql, modes string) error {
 		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
 			if strings.HasPrefix(sql[i:], "/*!") || strings.HasPrefix(sql[i:], "/*M!") || strings.HasPrefix(sql[i:], "/*m!") ||
 				strings.HasPrefix(sql[i:], "/*+") {
-				return errors.New("executable comments and optimizer hints are not supported")
+				return "", 0, errors.New("executable comments and optimizer hints are not supported")
 			}
 			j := strings.Index(sql[i+2:], "*/")
 			if j < 0 {
-				return errors.New("unterminated block comment")
+				return "", 0, errors.New("unterminated block comment")
 			}
 			i += j + 4
 			continue
 		}
-		if ended {
-			return errors.New("expected one SQL statement")
+		if i > end {
+			return "", 0, errors.New("expected one SQL statement")
 		}
 		if c == ';' {
 			if depth != 0 {
-				return errors.New("unexpected semicolon")
+				return "", 0, errors.New("unexpected semicolon")
 			}
-			ended = true
+			// Allow only whitespace and plain comments after the terminator. Omit the suffix from the parser input.
+			end = i
 			i++
 			continue
 		}
 		if c == '\'' || c == '"' || c == '`' {
+			start := i
 			allowEscape := !noBackslash && (c == '\'' || (c == '"' && !ansi))
 			closed := false
 			i++
@@ -90,13 +106,27 @@ func preflight(sql, modes string) error {
 				i++
 			}
 			if !closed {
-				return errors.New("unterminated quote")
+				return "", 0, errors.New("unterminated quote")
+			}
+			// Escape backticks inside double-quoted identifiers. When backslash escapes are disabled,
+			// encode each literal backslash for the Vitess string lexer.
+			if c == '"' && ansi {
+				normalized.WriteString(sql[copied:start])
+				normalized.WriteByte('`')
+				name := strings.ReplaceAll(sql[start+1:i-1], `""`, `"`)
+				normalized.WriteString(strings.ReplaceAll(name, "`", "``"))
+				normalized.WriteByte('`')
+				copied = i
+			} else if c != '`' && noBackslash && strings.Contains(sql[start:i], `\`) {
+				normalized.WriteString(sql[copied:start])
+				normalized.WriteString(strings.ReplaceAll(sql[start:i], `\`, `\\`))
+				copied = i
 			}
 			prev = "quoted"
 			continue
 		}
 		if c == '(' {
-			// 表名、索引名后也可以跟括号。只在 AST 中判断函数调用。
+			// Table and index names can also precede parentheses. Identify calls from the AST.
 			prev = "("
 			depth++
 			i++
@@ -105,7 +135,7 @@ func preflight(sql, modes string) error {
 		if c == ')' {
 			depth--
 			if depth < 0 {
-				return errors.New("unbalanced parentheses")
+				return "", 0, errors.New("unbalanced parentheses")
 			}
 			prev = ")"
 			i++
@@ -118,28 +148,41 @@ func preflight(sql, modes string) error {
 			}
 			cur := sql[start:i]
 			switch {
-			case strings.EqualFold(cur, "REFERENCES"):
-				return errors.New("foreign key definitions are not supported")
+			case highNot && strings.EqualFold(cur, "NOT"):
+				return "", 0, errors.New("HIGH_NOT_PRECEDENCE with NOT is not supported")
 			case strings.EqualFold(cur, "OUTFILE"), strings.EqualFold(cur, "DUMPFILE"):
-				return errors.New("file and session operations are not supported")
+				return "", 0, errors.New("file and session operations are not supported")
 			case strings.EqualFold(prev, "FOR") && (strings.EqualFold(cur, "UPDATE") || strings.EqualFold(cur, "SHARE")),
 				strings.EqualFold(prev, "LOCK") && strings.EqualFold(cur, "IN"):
-				return errors.New("locking reads are not supported")
+				return "", 0, errors.New("locking reads are not supported")
 			}
 			prev = cur
 			continue
 		}
 		if c == '\\' {
-			return errors.New("mysql client metacommands are not server SQL")
+			return "", 0, errors.New("mysql client metacommands are not server SQL")
+		}
+		if c == '?' {
+			markers++
+		}
+		if c == ':' || strings.HasPrefix(sql[i:], "//") {
+			return "", 0, errors.New("only MySQL placeholders and comments are supported")
+		}
+		if pipes && strings.HasPrefix(sql[i:], "||") {
+			return "", 0, errors.New("PIPES_AS_CONCAT with || is not supported")
 		}
 		if c == '@' {
-			return errors.New("file and session operations are not supported")
+			return "", 0, errors.New("file and session operations are not supported")
 		}
 		prev = "symbol"
 		i++
 	}
 	if depth != 0 || prev == "" {
-		return errors.New("expected a complete SQL statement")
+		return "", 0, errors.New("expected a complete SQL statement")
 	}
-	return nil
+	if copied == 0 {
+		return sql[:end], markers, nil
+	}
+	normalized.WriteString(sql[copied:end])
+	return normalized.String(), markers, nil
 }

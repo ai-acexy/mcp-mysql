@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmod, cp, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -49,7 +49,7 @@ function command(file, args, cwd, env, input) {
   });
 }
 
-// 在临时项目中验证安装结果，防止 npx 复用上一次同版本的启动器。
+// Verify installation in a temporary project so npx cannot reuse a previous launcher with the same version.
 async function installFor(cwd, env, selection, flags = []) {
   fetched.clear();
   await mkdir(cwd);
@@ -58,7 +58,7 @@ async function installFor(cwd, env, selection, flags = []) {
     ...flags, wrapper.name + '@' + version], cwd, env);
   assert.equal(install.code, 0, install.err);
   const expected = [wrapper.name, wrapper.name + '-' + selection];
-  // 共享缓存命中时可能没有下载请求，仍需核对实际安装的包。
+  // A shared cache hit can skip the download. Still verify the installed packages.
   for (const path of fetched) {
     assert(expected.some(name => path === '/tarballs/' + name.slice(1).replace('/', '-') + '-' + version + '.tgz'),
       'unexpected tarball: ' + path);
@@ -93,12 +93,15 @@ try {
   const cwd = join(temp, 'consumer');
   const artifacts = [];
   if (real) {
-    // 使用最终 tarball，让 npm 根据每个包声明的 os 和 cpu 选择二进制。
-    for (const dir of ['wrapper', ...Object.keys(wrapper.optionalDependencies).map(name => name.slice(wrapper.name.length + 1))]) {
-      const manifest = JSON.parse(await readFile(join(root, 'dist/packages', dir, 'package.json'), 'utf8'));
+    // Other runners receive only the archives and checksums. Use the metadata npm will install.
+    const dist = join(root, 'dist');
+    for (const name of [wrapper.name, ...Object.keys(wrapper.optionalDependencies)]) {
+      const filename = name.slice(1).replace('/', '-') + '-' + version + '.tgz';
+      const manifest = JSON.parse(execFileSync('tar', ['-xOzf', filename, 'package/package.json'],
+        { cwd: dist, encoding: 'utf8' }));
+      assert.equal(manifest.name, name);
       assert.equal(manifest.version, version);
-      const filename = manifest.name.slice(1).replace('/', '-') + '-' + version + '.tgz';
-      artifacts.push([manifest, filename, join(root, 'dist', filename)]);
+      artifacts.push([manifest, filename, join(dist, filename)]);
     }
   } else {
     const wrapDir = join(temp, 'wrapper');

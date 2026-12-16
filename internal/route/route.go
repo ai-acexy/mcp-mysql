@@ -169,7 +169,7 @@ func (c *ownedSSHConn) Close() error {
 }
 
 func sshDial(upstream Dial, s config.SSH) (Dial, error) {
-	// 仅省略配置时跳过主机身份校验。指定文件后，加载或验证失败都必须终止连接。
+	// Skip host verification only when no file is configured. Fail on load or verification errors.
 	var checkHost ssh.HostKeyCallback
 	if s.KnownHosts == "" {
 		checkHost = ssh.InsecureIgnoreHostKey()

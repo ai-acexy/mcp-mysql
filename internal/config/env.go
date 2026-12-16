@@ -276,7 +276,7 @@ func parseSettings(values map[string]string) (Config, error) {
 		}
 	}
 	for name, p := range cfg.Profiles {
-		if len(p.Allow.Names()) == 0 {
+		if p.Allow == (Permissions{}) {
 			delete(cfg.Profiles, name)
 		}
 	}
