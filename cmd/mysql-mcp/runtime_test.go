@@ -77,7 +77,17 @@ func TestReloadDatabase(t *testing.T) {
 			t.Fatal("reload rollback", msg)
 		}
 	}
-	write(base + strings.Replace(dev, "placeholder", "rotated", 1) + "  fresh: {host: 127.0.0.1, port: 1, database: fresh, user: u, password: placeholder}\n")
+	write(base + "  dev:\n    host: db.invalid\n    user: u\n    password: placeholder\n    database: [a, b]\n    tablePermissions:\n      - {permissions: [select], tables: {a: [x]}}\n      - {permissions: [typo], tables: {a: [x]}}\n      - {permissions: [], tables: [y]}\n")
+	badReload, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "reload_database", Arguments: map[string]any{}})
+	if err != nil || !badReload.IsError || badReload.StructuredContent == nil || rt.revision != initial || rt.dbs["dev"] != prior {
+		t.Fatal("invalid permission reload did not roll back")
+	}
+	var details diagnostic
+	report := badReload.Content[0].(*mcp.TextContent).Text
+	if json.Unmarshal([]byte(report), &details) != nil || details.Code != "RELOAD_FAILED" || len(details.Issues) != 3 || details.Issues[0].Path != "databases.dev.tablePermissions[1].permissions[0]" || details.Issues[1].RelatedLine != 9 || details.Issues[2].Code != "TABLE_DATABASE_REQUIRED" || strings.Contains(report, "placeholder") || strings.Contains(report, "typo") {
+		t.Fatal("incorrect config diagnostic", report)
+	}
+	write(base + strings.Replace(dev, "placeholder", "rotated", 1) + "  fresh: {host: 127.0.0.1, port: 1, database: fresh, user: u, password: placeholder, permissions: [], tablePermissions: [{permissions: [select], tables: [orders]}, {permissions: [], tables: [hidden]}]}\n")
 	changed := rt.active.Done()
 	msg := callMCP(t, cs, "reload_database", map[string]any{}, false)
 	select {
@@ -89,6 +99,9 @@ func TestReloadDatabase(t *testing.T) {
 	if json.Unmarshal([]byte(msg), &result) != nil || result.Revision != initial+1 || result.ConnectionVerified ||
 		!strings.Contains(result.NextAction, "sql_execute") || !result.ReloadSupported || len(result.Profiles) != 3 {
 		t.Fatal("invalid reload snapshot or instructions")
+	}
+	if !strings.Contains(msg, "tablePermissions") || !strings.Contains(msg, "\"permissions\":[]") {
+		t.Fatal("missing grouped permissions")
 	}
 	if strings.Contains(msg, "rotated") || strings.Contains(msg, "127.0.0.1") {
 		t.Fatal("reload leaked connection details")
@@ -148,6 +161,18 @@ func TestReloadHTTPScope(t *testing.T) {
 	rt := newRuntime(spec)
 	initial := rt.revision
 	defer rt.close()
+	hidden := "transport: http\nhttp: {token: placeholder, profiles: [dev]}\ndatabases:\n  dev: {host: db.invalid, user: u, password: placeholder, database: d}\n  prod: {host: db.invalid, user: u, password: placeholder, database: internal, tablePermissions: [{permissions: [bad], tables: [x]}]}\n"
+	if err := os.WriteFile(path, []byte(hidden), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = rt.reload(t.Context())
+	if err == nil {
+		t.Fatal("invalid hidden configuration accepted")
+	}
+	issues := toolDiagnostic(err).Issues
+	if len(issues) != 1 || issues[0].Path != "$" || issues[0].Line != 0 || issues[0].Profile != "" {
+		t.Fatal("hidden profile exposed")
+	}
 	write("dev, prod", "select")
 	if _, err := rt.reload(t.Context()); err == nil || !strings.Contains(err.Error(), "RESTART_REQUIRED") {
 		t.Fatal("HTTP scope expansion accepted")
@@ -326,5 +351,128 @@ func TestRevisionAndRetirementLimit(t *testing.T) {
 	a.retiring.Store(2)
 	if _, err := a.reload(t.Context()); err == nil || toolDiagnostic(err).Code != "RELOAD_BUSY" {
 		t.Fatal("unbounded retirement")
+	}
+}
+
+type nameModeSession struct {
+	countingSession
+	mode int64
+}
+
+func (s *nameModeSession) QueryContext(ctx context.Context, text string, args []driver.NamedValue) (driver.Rows, error) {
+	if text == "SELECT @@lower_case_table_names" {
+		s.calls = append(s.calls, text)
+		if s.fail {
+			return nil, errors.New("private mode query failure")
+		}
+		return &oneRow{values: []driver.Value{s.mode}}, nil
+	}
+	rows, err := s.countingSession.QueryContext(ctx, text, args)
+	if err == nil && strings.HasSuffix(text, ",@@lower_case_table_names") {
+		row := rows.(*oneRow)
+		row.values = append(row.values, s.mode)
+	}
+	return rows, err
+}
+
+func TestTableNameModeReload(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode int64
+		fail bool
+	}{
+		{"exact", 0, false}, {"folded", 1, false}, {"preserved", 2, false}, {"mode unavailable", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db.yaml")
+			const body = "databases:\n  dev:\n    host: db.invalid\n    user: u\n    password: placeholder\n    database: d\n    permissions: []\n    tablePermissions:\n      - {permissions: [select], tables: [Orders]}\n      - {permissions: [], tables: [orders]}\n"
+			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			spec, err := config.LoadYAML(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt := newRuntime(spec)
+			defer rt.close()
+			rt.dbs["dev"].Close()
+			s := &nameModeSession{mode: tc.mode}
+			s.fail = tc.fail
+			db := &profilePool{DB: sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})}
+			rt.dbs["dev"] = db
+			initial := rt.revision
+			rt.list(t.Context())
+			if len(s.calls) != 0 {
+				t.Fatal("list queried server mode")
+			}
+			out, err := rt.reload(t.Context())
+			if len(s.calls) != 1 {
+				t.Fatal("missing mode check")
+			}
+			if tc.fail {
+				if err != nil || out.ConnectionVerified || out.Revision != initial+1 || out.Profiles[0].Available || strings.Contains(out.Profiles[0].Failure.Error(), "private") {
+					t.Fatal("mode query failure must be reported as unavailable", err)
+				}
+				return
+			}
+			if tc.mode == 0 {
+				if err != nil || !out.ConnectionVerified || out.Revision != initial+1 {
+					t.Fatal("exact name reload", err)
+				}
+			} else {
+				var d *diagnostic
+				if !errors.As(err, &d) || d.Code != "RELOAD_FAILED" || len(d.Issues) != 1 || d.Issues[0].Code != "TABLE_NAME_CONFLICT" || d.Issues[0].Line != 10 || d.Issues[0].RelatedLine != 9 || rt.revision != initial || rt.dbs["dev"] != db {
+					t.Fatal("conflicting reload", err)
+				}
+			}
+			// 冷启动没有候选探测，物理会话仍须独立防止错误规则生效。
+			for _, name := range []string{"Orders", "orders"} {
+				_, err := rt.execute(t.Context(), statement{Profile: "dev", SQL: "SELECT * FROM " + name})
+				switch {
+				case tc.mode != 0:
+					if err == nil || !strings.Contains(err.Error(), "TABLE_NAME_CONFLICT") {
+						t.Fatal("expected session conflict", err)
+					}
+				case name == "Orders":
+					if err != nil {
+						t.Fatal("expected allowed case", err)
+					}
+				default:
+					if err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") {
+						t.Fatal("expected denied case", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTableNameSessionReuse(t *testing.T) {
+	for _, mode := range []int64{0, 1, 2} {
+		s := &nameModeSession{mode: mode}
+		db := &profilePool{DB: sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})}
+		p := config.Profile{Database: "d", Databases: []string{"d"}, QueryTimeout: time.Second, MaxRows: 10, MaxBytes: 256,
+			TablePermissions: config.TablePermissions{"d": {"Orders": {Select: true}}}}
+		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": p}}, dbs: map[string]*profilePool{"dev": db}}
+		_, invalid := rt.probeProfiles(t.Context(), true)
+		if invalid != nil || len(s.calls) != 0 {
+			t.Fatal("unexpected name probe")
+		}
+		for _, name := range []string{"Orders", "orders", "ORDERS", "items", "Orders"} {
+			count := len(s.calls)
+			stmt := statement{Profile: "dev", SQL: "SELECT * FROM " + name}
+			_, err := rt.execute(t.Context(), stmt)
+			if name == "items" || mode == 0 && name != "Orders" {
+				if err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") || len(s.calls) != count {
+					t.Fatalf("mode %d, denied %s: %v", mode, name, err)
+				}
+			} else if err != nil || s.calls[len(s.calls)-1] != stmt.SQL {
+				t.Fatalf("mode %d, original query %s: %v", mode, name, err)
+			}
+		}
+		rt.close()
+		if strings.Count(strings.Join(s.calls, ";"), "@@lower_case_table_names") != 1 || p.FoldTableNames || p.PermissionsFor("d", "orders").Select {
+			t.Fatal("physical connection should initialize once without changing the profile")
+		}
 	}
 }

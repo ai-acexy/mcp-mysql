@@ -1,6 +1,6 @@
 {
   "name": "@acexy/mysql-mcp",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "MySQL MCP server for stdio and Streamable HTTP with multiple connections, per-profile SQL permissions, SSH tunnels, and proxies",
   "keywords": [
     "mysql",
@@ -39,10 +39,10 @@
     "registry": "https://registry.npmjs.org/"
   },
   "optionalDependencies": {
-    "@acexy/mysql-mcp-darwin-arm64": "0.1.4",
-    "@acexy/mysql-mcp-darwin-x64": "0.1.4",
-    "@acexy/mysql-mcp-linux-arm64": "0.1.4",
-    "@acexy/mysql-mcp-linux-x64": "0.1.4",
-    "@acexy/mysql-mcp-win32-x64": "0.1.4"
+    "@acexy/mysql-mcp-darwin-arm64": "0.1.5",
+    "@acexy/mysql-mcp-darwin-x64": "0.1.5",
+    "@acexy/mysql-mcp-linux-arm64": "0.1.5",
+    "@acexy/mysql-mcp-linux-x64": "0.1.5",
+    "@acexy/mysql-mcp-win32-x64": "0.1.5"
   }
 }

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net"
 	"time"
+
+	"github.com/ai-acexy/mcp-mysql/internal/config"
 )
 
 // Preserve the MySQL driver's context support and parameter binding.
@@ -53,6 +55,7 @@ type sessionConn struct {
 	wire        *wireHandle
 	mode        string
 	initialized bool
+	folded      config.TablePermissions
 }
 
 // The pool lends each connection exclusively and handles idle cleanup and reuse with the driver.

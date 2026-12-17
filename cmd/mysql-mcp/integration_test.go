@@ -410,6 +410,21 @@ func TestLocalMySQL(t *testing.T) {
 			t.Fatal("unexpected blocked write diagnostic", d)
 		}
 	})
+	t.Run("table permissions", func(t *testing.T) {
+		writer := "'" + id + "w'@'%'"
+		credential := "Aa9!" + rand.Text()
+		setup("create test writer", "CREATE USER "+writer+" IDENTIFIED BY '"+credential+"'")
+		cleanup("DROP USER " + writer)
+		for _, db := range []string{a, b} {
+			setup("grant test writer", "GRANT ALL ON "+db+".* TO "+writer)
+			setup("create policy table", "CREATE TABLE "+db+".policy_items LIKE "+db+".items")
+			setup("seed policy table", "INSERT INTO "+db+".policy_items VALUES (1,'"+db+"')")
+		}
+		setup("create dual control", "CREATE TABLE "+a+".`dual` LIKE "+a+".items")
+		setup("seed dual control", "INSERT INTO "+a+".`dual` VALUES (1,'real table')")
+		setup("create sink", "CREATE TABLE "+a+".sink LIKE "+a+".items")
+		testLocalTables(t, admin, port, id+"w", credential, a, b)
+	})
 	t.Run("reload", func(t *testing.T) {
 		testLocalReload(t, reader, port, secret)
 	})
@@ -574,4 +589,212 @@ func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
 	if err != nil || !strings.Contains(res.Content[0].(*mcp.TextContent).Text, p.Database) {
 		t.Fatal("new revision could not read expected database", err)
 	}
+}
+
+// 用两库权限均高于 MCP 的临时账号核对 SQL、持久化结果和同会话重载。
+func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b string) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	base := "databases:\n  local:\n    host: 127.0.0.1\n    port: " + port + "\n    user: " + user + "\n    password: '" + password + "'\n    database: [" + a + ", " + b + "]\n"
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(base+body), 0600); err != nil {
+			t.Fatal("cannot write test file")
+		}
+	}
+	const groups = "    tablePermissions:\n"
+	rules := groups + "      - permissions: [select, update]\n        tables: {" + a + ": [policy_items]}\n" +
+		"      - permissions: [insert]\n        tables: {" + a + ": [sink]}\n" +
+		"      - permissions: []\n        tables: {" + b + ": [policy_items]}\n" +
+		"      - permissions: [ddl, insert, delete]\n        tables: {" + a + ": [ct]}\n"
+	write(rules)
+	spec, err := config.LoadYAML(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := newRuntime(spec)
+	defer rt.close()
+	var lower int
+	if err := admin.QueryRowContext(ctx, "SELECT @@lower_case_table_names").Scan(&lower); err != nil {
+		t.Fatal("server name mode unavailable")
+	}
+	t.Log("lower_case_table_names", lower)
+	var original string
+	if err := rt.dbs["local"].QueryRowContext(ctx, "SELECT label FROM "+b+".policy_items").Scan(&original); err != nil {
+		t.Fatal(databaseError("control", err))
+	} else if original != b {
+		t.Fatal("wide grant not confirmed")
+	}
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := newServer(rt).Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "policy", Version: "1"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	revision := rt.revision
+	exec := func(q, want string, params ...string) string {
+		t.Helper()
+		input := map[string]any{"profile": "local", "revision": revision, "sql": q}
+		if len(params) > 0 {
+			input["params"] = params
+		}
+		msg := callMCP(t, cs, "sql_execute", input, want != "")
+		var d diagnostic
+		if want != "" && (json.Unmarshal([]byte(msg), &d) != nil || d.Code != want) {
+			t.Errorf("%s: expected %s, got %.180s", q, want, msg)
+		}
+		return msg
+	}
+	// 核对真实返回的对象，防止误将空结果当作枚举成功。
+	discover := func(q, name string, params ...string) {
+		t.Helper()
+		var got result
+		if json.Unmarshal([]byte(exec(q, "", params...)), &got) != nil {
+			t.Fatal("invalid discovery response")
+		}
+		for _, row := range got.Rows {
+			if len(row) > 0 && row[0] == name {
+				return
+			}
+		}
+		t.Fatalf("expected %s in discovery result for %s", name, q)
+	}
+	for _, q := range []string{
+		"SELECT label FROM policy_items",
+		"SELECT label FROM labels",
+		"WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT * FROM r",
+		"SELECT * FROM policy_items x JOIN " + b + ".items y ON x.id=y.id",
+		"WITH sink AS (SELECT * FROM policy_items) SELECT * FROM sink",
+		"SELECT j.n FROM JSON_TABLE('[1]', '$[*]' COLUMNS(n INT PATH '$')) j",
+		"WITH chosen AS (SELECT * FROM policy_items) SELECT * FROM chosen",
+		"SELECT * FROM (SELECT id FROM policy_items) d JOIN policy_items x ON x.id=d.id",
+		"UPDATE policy_items i JOIN (SELECT 1 AS id) x ON i.id=x.id SET i.label='changed'",
+		"INSERT INTO sink SELECT * FROM policy_items",
+		"CREATE TABLE ct AS SELECT * FROM policy_items", "DROP TABLE ct",
+		"SHOW COLUMNS FROM policy_items", "EXPLAIN SELECT * FROM policy_items",
+	} {
+		exec(q, "")
+	}
+	const meta = "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=?"
+	exec(meta, "", a, "policy_items")
+	if lower != 0 {
+		exec("SELECT * FROM "+b+".POLICY_ITEMS", "PERMISSION_DENIED")
+	}
+	// 语法和数据库权限均允许时，确认 MCP 仍拒绝无法定位的写目标。
+	const ambiguous = "UPDATE policy_items i JOIN (SELECT 1 AS n) d ON d.n=i.id SET label='unexpected'"
+	stmt, err := rt.dbs["local"].PrepareContext(ctx, ambiguous)
+	if err != nil {
+		t.Fatal(databaseError("prepare control", err))
+	}
+	stmt.Close()
+	exec(ambiguous, "SQL_UNSUPPORTED")
+	exec("SELECT * FROM missing_table", "MYSQL_ERROR")
+	discover("SHOW TABLES", "sink")
+	discover("SHOW FULL TABLES FROM "+b, "policy_items")
+	discover("SHOW TABLE STATUS FROM "+b, "policy_items")
+	discover(meta, "label", b, "policy_items")
+	discover("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema=DATABASE()", "sink")
+	exec("SELECT TABLE_NAME FROM information_schema.tables", "METADATA_SCOPE_REQUIRED")
+	exec("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema=?", "PERMISSION_DENIED", "outside")
+	exec("SHOW TABLES FROM outside", "PERMISSION_DENIED")
+	for _, q := range []string{
+		"SELECT * FROM " + b + ".policy_items", "SELECT * FROM sink", "SHOW CREATE TABLE " + b + ".policy_items",
+		"SELECT label FROM policy_items WHERE EXISTS (SELECT 1 FROM " + b + ".policy_items)",
+		"SELECT * FROM policy_items UNION SELECT * FROM " + b + ".policy_items",
+		"WITH x AS (SELECT * FROM " + b + ".policy_items) SELECT * FROM x",
+		"UPDATE policy_items SET label='forbidden' WHERE EXISTS (SELECT 1 FROM " + b + ".policy_items)",
+		"DELETE FROM policy_items", "INSERT INTO sink SELECT * FROM " + b + ".policy_items",
+		"UPDATE " + b + ".policy_items SET label='forbidden'", "SELECT * FROM policy_items a JOIN " + b + ".policy_items b ON a.id=b.id",
+	} {
+		prepared, err := rt.dbs["local"].PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatalf("MySQL control %s: %v", q, databaseError("prepare control", err))
+		}
+		prepared.Close()
+		exec(q, "PERMISSION_DENIED")
+	}
+	var label string
+	for _, q := range []string{"SELECT label FROM " + a + ".sink", "SELECT label FROM " + a + ".policy_items"} {
+		if err := admin.QueryRowContext(ctx, q).Scan(&label); err != nil || label != "changed" {
+			t.Fatal("write mismatch")
+		}
+	}
+	if err := admin.QueryRowContext(ctx, "SELECT label FROM "+b+".policy_items").Scan(&label); err != nil || label != b {
+		t.Fatal("denied table changed")
+	}
+	write(rules + "      - permissions: [bad]\n        tables: {" + a + ": [policy_items]}\n")
+	msg := callMCP(t, cs, "reload_database", map[string]any{}, true)
+	if !strings.Contains(msg, "UNKNOWN_PERMISSION") || !strings.Contains(msg, "DUPLICATE_TABLE_PERMISSION") || strings.Contains(msg, password) || rt.revision != revision {
+		t.Fatal("unexpected invalid reload response")
+	}
+	exec("SELECT * FROM "+b+".policy_items", "PERMISSION_DENIED")
+	exec("SELECT * FROM policy_items", "")
+	if lower != 0 {
+		oldPool := rt.dbs["local"]
+		write(rules + "      - permissions: []\n        tables: {" + a + ": [POLICY_ITEMS]}\n")
+		msg = callMCP(t, cs, "reload_database", map[string]any{}, true)
+		var d diagnostic
+		if json.Unmarshal([]byte(msg), &d) != nil || d.Code != "RELOAD_FAILED" || len(d.Issues) != 1 || strings.Contains(msg, password) {
+			t.Fatal("invalid case conflict diagnostic")
+		}
+		issue := d.Issues[0]
+		if issue.Code != "TABLE_NAME_CONFLICT" || issue.Path != "databases.local.tablePermissions[4].tables."+a+"[0]" || issue.Line != 18 || issue.RelatedLine != 10 || issue.Column == 0 || issue.Hint == "" {
+			t.Fatal("incorrect conflict location", issue)
+		}
+		if rt.revision != revision || rt.dbs["local"] != oldPool {
+			t.Fatal("case conflict replaced the active configuration")
+		}
+		exec("UPDATE PoLiCy_ItEmS AS x SET X.label='after rollback' WHERE X.id=1", "")
+		discover("SELECT label FROM POLICY_ITEMS", "after rollback")
+		exec("UPDATE "+b+".POLICY_ITEMS SET label='forbidden'", "PERMISSION_DENIED")
+		exec("SELECT * FROM "+b+".POLICY_ITEMS", "PERMISSION_DENIED")
+	}
+	name := "policy_items"
+	if lower != 0 {
+		name = "PoLiCy_ItEmS"
+	}
+	write("    permissions: []\n" + groups + "      - permissions: [select]\n        tables: {" + b + ": [" + name + "]}\n")
+	msg = callMCP(t, cs, "reload_database", map[string]any{}, false)
+	if !strings.Contains(msg, "tablePermissions") || rt.revision != revision+1 {
+		t.Fatal("reload did not apply")
+	}
+	exec("SELECT * FROM policy_items", "CONFIGURATION_CHANGED")
+	revision = rt.revision
+	discover("SHOW TABLES", "policy_items")
+	discover("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema=DATABASE()", "policy_items")
+	exec("SELECT * FROM policy_items", "PERMISSION_DENIED")
+	exec("SELECT * FROM "+b+".policy_items", "")
+	discover("SELECT DATABASE()", a)
+	discover("SELECT 1", "1")
+	discover("SELECT 1 FROM DUAL", "1")
+	discover("SELECT label,(SELECT 1) FROM "+b+".policy_items", b)
+	discover("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<3) SELECT MAX(x) FROM n", "3")
+	discover("WITH picked AS (SELECT label FROM "+b+".policy_items) SELECT * FROM picked", b)
+	if lower != 0 {
+		discover("WITH picked AS (SELECT label FROM "+b+".POLICY_ITEMS) SELECT * FROM PICKED", b)
+		discover("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM N WHERE x<3) SELECT MAX(x) FROM N", "3")
+		exec("UPDATE "+b+".POLICY_ITEMS SET label='forbidden'", "PERMISSION_DENIED")
+		exec("SELECT * FROM POLICY_ITEMS", "PERMISSION_DENIED")
+	}
+	for _, q := range []string{
+		"SELECT label FROM `dual`", "SELECT label FROM " + a + ".dual", "SELECT (SELECT label FROM " + a + ".`dual`)",
+		"SELECT (SELECT label FROM policy_items)", "WITH policy_items AS (SELECT 1) SELECT * FROM " + a + ".policy_items",
+		"WITH picked AS (SELECT * FROM policy_items) SELECT * FROM picked", "SHOW CREATE TABLE policy_items",
+	} {
+		prepared, err := rt.dbs["local"].PrepareContext(ctx, q)
+		if err != nil {
+			t.Fatalf("MySQL control %s: %v", q, databaseError("prepare control", err))
+		}
+		prepared.Close()
+		exec(q, "PERMISSION_DENIED")
+	}
+	if err := admin.QueryRowContext(ctx, "SELECT label FROM "+b+".policy_items").Scan(&label); err != nil || label != b {
+		t.Fatal("denied mixed case write changed data")
+	}
+	t.Log("wide grants, read/write targets, metadata, effective writes, rollback and revocation passed")
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -31,31 +32,50 @@ func LoadYAML(path string) (Config, error) {
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return Config{}, errors.New("cannot open YAML configuration")
+		return Config{}, yamlFailure("CONFIG_FILE_UNREADABLE", "Cannot open YAML configuration.", "Check the configured file and read access.", 0)
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
-		return Config{}, errors.New("expected a regular YAML file up to 1 MiB")
+	if err != nil || !info.Mode().IsRegular() {
+		return Config{}, yamlFailure("CONFIG_FILE_UNREADABLE", "Invalid YAML file.", "Use a regular file.", 0)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
-	if err != nil || len(data) > 1<<20 {
-		return Config{}, errors.New("cannot read YAML configuration")
+	if err != nil {
+		return Config{}, yamlFailure("CONFIG_FILE_UNREADABLE", "Cannot read YAML configuration.", "Check read access.", 0)
+	}
+	if len(data) > 1<<20 {
+		return Config{}, yamlFailure("CONFIG_FILE_TOO_LARGE", "Configuration exceeds 1 MiB.", "Reduce the YAML file size.", 0)
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
-	if dec.Decode(&doc) != nil || len(doc.Content) != 1 || dec.Decode(new(yaml.Node)) != io.EOF {
-		return Config{}, errors.New("expected one valid YAML document")
+	if err := dec.Decode(&doc); err != nil {
+		// 解析器错误可能包含原文，只提取行号。
+		var line int
+		fmt.Sscanf(err.Error(), "yaml: line %d:", &line)
+		return Config{}, yamlFailure("YAML_SYNTAX_ERROR", "Cannot parse YAML.", "Check indentation, quotes and list delimiters.", line)
+	}
+	if len(doc.Content) != 1 || dec.Decode(new(yaml.Node)) != io.EOF {
+		return Config{}, yamlFailure("YAML_SYNTAX_ERROR", "Expected one YAML document.", "Remove extra documents or trailing content.", 0)
 	}
 	values := map[string]string{}
-	if err := yamlGroup(doc.Content[0], "root", prefix, values); err != nil {
-		return Config{}, err
+	s := yamlSettings{values: values, fields: map[string]location{}, rules: map[string]TablePermissions{}, foldConflicts: map[string]*ValidationError{}}
+	s.group(location{node: doc.Content[0], path: "$"}, "root", prefix)
+	if len(s.Issues) > 0 {
+		return Config{}, &s.ValidationError
 	}
-	cfg, err := parseSettings(values)
+	cfg, err := parseSettings(values, s.rules)
 	if err != nil {
-		return Config{}, err
+		var invalid *settingError
+		if errors.As(err, &invalid) {
+			if field, ok := s.fields[invalid.key]; ok {
+				s.add(field, "INVALID_FIELD_VALUE", "Invalid or conflicting setting.", invalid.hint, 0)
+				return Config{}, &s.ValidationError
+			}
+		}
+		return Config{}, yamlFailure("INVALID_FIELD_VALUE", "Configuration validation failed.", err.Error(), 0)
 	}
 	cfg.YAMLPath = path
+	cfg.foldConflicts = s.foldConflicts
 	for name, p := range cfg.Profiles {
 		p.password = values[p.PasswordEnv]
 		if p.Proxy != nil {
@@ -69,77 +89,122 @@ func LoadYAML(path string) (Config, error) {
 	return cfg, nil
 }
 
-func yamlGroup(n *yaml.Node, group, base string, values map[string]string) error {
+type yamlSettings struct {
+	ValidationError
+	values        map[string]string
+	fields        map[string]location
+	rules         map[string]TablePermissions
+	foldConflicts map[string]*ValidationError
+}
+
+func (s *yamlSettings) group(l location, group, base string) {
+	n := l.node
 	if n.Kind != yaml.MappingNode || len(n.Content) == 0 {
-		return fmt.Errorf("expected a nonempty %s mapping at line %d", group, n.Line)
+		s.add(l, "INVALID_FIELD_TYPE", "Expected a nonempty "+group+" mapping.", "Check indentation and field names.", 0)
+		return
 	}
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	var names []string
+	var groups location
 	for i := 0; i < len(n.Content); i += 2 {
 		key, v := n.Content[i], n.Content[i+1]
 		k := key.Value
-		invalid := fmt.Errorf("invalid or duplicate %s field at line %d", group, key.Line)
-		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" || seen[k] {
-			return invalid
+		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+			s.add(l.child(key, ""), "INVALID_FIELD_TYPE", "Expected a string key.", "Use a named field.", 0)
+			continue
 		}
-		seen[k] = true
+		if prior := seen[k]; prior != 0 {
+			s.add(l.child(key, ""), "DUPLICATE_FIELD", "Duplicate mapping key.", "Keep only one occurrence of this key.", prior)
+			continue
+		}
+		seen[k] = key.Line
+		field := l.child(v, "."+k)
+		if group == "root" {
+			field.path = k
+		}
 		switch {
 		case group == "databases":
 			if !alias.MatchString(k) || k == "http" || len(names) >= 32 {
-				return invalid
+				s.add(l.child(key, ""), "INVALID_FIELD_VALUE", "Invalid profile alias or too many profiles.", "Use up to 32 unique lowercase aliases, excluding http.", 0)
+				continue
 			}
 			names = append(names, k)
-			if err := yamlGroup(v, "profile", prefix+strings.ToUpper(k)+"_", values); err != nil {
-				return err
-			}
+			field.profile = k
+			s.group(field, "profile", prefix+strings.ToUpper(k)+"_")
 		case group == "root" && (k == "databases" || k == "http"),
 			group == "profile" && (k == "limits" || k == "proxy" || k == "ssh" || k == "tls" && v.Kind == yaml.MappingNode):
-			if err := yamlGroup(v, k, base, values); err != nil {
-				return err
-			}
+			s.group(field, k, base)
 		case group == "profile" && k == "permissions":
-			if v.Kind != yaml.SequenceNode {
-				return invalid
+			ops := s.permissions(field).Names()
+			for _, op := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "DDL"} {
+				s.values[base+"ALLOW_"+op] = strconv.FormatBool(slices.Contains(ops, op))
 			}
-			allowed := []string{"select", "insert", "update", "delete", "ddl"}
-			for _, op := range allowed {
-				values[base+"ALLOW_"+strings.ToUpper(op)] = "false"
-			}
-			for _, item := range v.Content {
-				op := strings.ToLower(item.Value)
-				name := base + "ALLOW_" + strings.ToUpper(op)
-				if item.Kind != yaml.ScalarNode || !slices.Contains(allowed, op) || values[name] == "true" {
-					return invalid
-				}
-				values[name] = "true"
-			}
+		case group == "profile" && k == "tablePermissions":
+			groups = field
 		default:
-			field := yamlFields[group][k]
+			name := yamlFields[group][k]
 			if group == "profile" && k == "tls" {
-				field = "TLS_ENABLED"
+				name = "TLS_ENABLED"
 			}
-			if field == "" {
-				return invalid
+			if name == "" {
+				s.add(l.child(key, ""), "UNKNOWN_FIELD", "Unknown "+group+" field.", "Check the field spelling and indentation.", 0)
+				continue
 			}
-			if v.Kind == yaml.SequenceNode && (field == "DATABASE" || field == "HTTP_PROFILES" || field == "HTTP_ALLOWED_ORIGINS") {
+			s.fields[base+name] = field
+			if v.Kind == yaml.SequenceNode && (name == "DATABASE" || name == "HTTP_PROFILES" || name == "HTTP_ALLOWED_ORIGINS") {
 				var items []string
-				for _, item := range v.Content {
+				for j, item := range v.Content {
 					if item.Kind != yaml.ScalarNode || item.Tag != "!!str" || strings.Contains(item.Value, ",") {
-						return invalid
+						s.add(field.item(item, j), "INVALID_FIELD_TYPE", "Invalid list entry.", "Use a string without commas.", 0)
+						continue
 					}
 					items = append(items, item.Value)
 				}
-				values[base+field] = strings.Join(items, ",")
+				s.values[base+name] = strings.Join(items, ",")
+			} else if v.Kind != yaml.ScalarNode || v.Tag == "!!null" || v.Value == "" {
+				s.add(field, "INVALID_FIELD_TYPE", "Expected a nonempty scalar.", "Supply a value of the correct type.", 0)
 			} else {
-				if v.Kind != yaml.ScalarNode || v.Tag == "!!null" || v.Value == "" {
-					return invalid
-				}
-				values[base+field] = v.Value
+				s.values[base+name] = v.Value
 			}
 		}
 	}
-	if group == "databases" {
-		values[prefix+"PROFILES"] = strings.Join(names, ",")
+	switch group {
+	case "root":
+		if seen["databases"] == 0 {
+			s.add(l, "MISSING_FIELD", "Missing databases.", "Define at least one database profile.", 0)
+		}
+	case "databases":
+		s.values[prefix+"PROFILES"] = strings.Join(names, ",")
+	case "profile":
+		for _, name := range []string{"host", "user", "password", "database"} {
+			if seen[name] == 0 {
+				s.add(l.child(n, "."+name), "MISSING_FIELD", "Required profile field missing.", "Supply the missing field.", 0)
+			}
+		}
+		dbs, err := list(s.values[base+"DATABASE"])
+		if seen["database"] != 0 && (err != nil || slices.ContainsFunc(dbs, func(db string) bool { return !validDatabase(db) })) {
+			s.add(s.fields[base+"DATABASE"], "INVALID_FIELD_VALUE", "Invalid database list.", "Use distinct, non-system database names without wildcards.", 0)
+		} else if groups.node != nil && len(dbs) > 0 {
+			var conflicts ValidationError
+			s.rules[l.profile] = s.tableGroups(groups, dbs, &conflicts)
+			if len(s.rules[l.profile]) > 0 {
+				field := s.fields[base+"DATABASE"]
+				seen := map[string]int{}
+				for i, db := range dbs {
+					entry := field
+					if field.node.Kind == yaml.SequenceNode {
+						entry = field.item(field.node.Content[i], i)
+					}
+					conflicts.checkName(entry, db, seen)
+				}
+				if len(conflicts.Issues) > 0 {
+					s.foldConflicts[l.profile] = &conflicts
+				}
+			}
+		}
 	}
-	return nil
+}
+
+func yamlFailure(code, message, hint string, line int) error {
+	return &ValidationError{Issues: []Issue{{Code: code, Path: "$", Message: message, Hint: hint, Line: line}}}
 }

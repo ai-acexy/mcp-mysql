@@ -19,7 +19,7 @@ func validSQLText(sql string) bool {
 }
 
 // Normalize only the parser input. Count placeholders in the original SQL and execute it unchanged.
-func parserInput(sql, modes string) (string, int, error) {
+func (a *authorization) parserInput(sql, modes string) (string, int, error) {
 	if !validSQLText(sql) {
 		return "", 0, errors.New("SQL must be nonempty UTF-8 of at most 64 KiB without NUL bytes")
 	}
@@ -108,6 +108,10 @@ func parserInput(sql, modes string) (string, int, error) {
 			if !closed {
 				return "", 0, errors.New("unterminated quote")
 			}
+			// Vitess 为省略 FROM 的 SELECT 补出 dual，只有显式引用的同名标识符可能是真表。
+			if (c == '`' || c == '"' && ansi) && sql[start+1:i-1] == "dual" && prev != "." && !strings.EqualFold(prev, "AS") {
+				a.quotedDual = true
+			}
 			// Escape backticks inside double-quoted identifiers. When backslash escapes are disabled,
 			// encode each literal backslash for the Vitess string lexer.
 			if c == '"' && ansi {
@@ -147,6 +151,14 @@ func parserInput(sql, modes string) (string, int, error) {
 				i++
 			}
 			cur := sql[start:i]
+			// Vitess 会把未加引号的 DUAL 转成小写。限定名中的真实实体需保留原始大小写。
+			if prev == "." && len(a.profile.TablePermissions) != 0 && strings.EqualFold(cur, "dual") && cur != "dual" {
+				normalized.WriteString(sql[copied:start])
+				normalized.WriteByte('`')
+				normalized.WriteString(cur)
+				normalized.WriteByte('`')
+				copied = i
+			}
 			switch {
 			case highNot && strings.EqualFold(cur, "NOT"):
 				return "", 0, errors.New("HIGH_NOT_PRECEDENCE with NOT is not supported")
@@ -175,6 +187,9 @@ func parserInput(sql, modes string) (string, int, error) {
 			return "", 0, errors.New("file and session operations are not supported")
 		}
 		prev = "symbol"
+		if c == '.' {
+			prev = "."
+		}
 		i++
 	}
 	if depth != 0 || prev == "" {

@@ -4,13 +4,87 @@
 
 [返回项目首页](../README_zh.md) · [快速开始](../README_zh.md#快速开始)
 
-先选择 [YAML](#yaml) 或[环境变量](#多连接与跨库联查)，再查看[工具调用与热重载](#工具调用与热重载)。已有可用连接，可以直接查看[写入权限](#写入权限与结构变更)、[代理与 SSH](#代理与跳板机)、[HTTP](#本地服务与令牌认证)、[SQL](#查询语句与返回结果)、[常见问题](#常见问题)或[环境变量速查](#环境变量与默认值)。
+## 选择配置方式
 
-> **远程连接**　所有连接路径默认关闭 MySQL TLS。建议在 YAML 设置 `tls: true`，或按连接别名设置 `MCP_MYSQL_PROD_TLS_ENABLED=true`。证书校验失败时不会降级。
+| 你的需求 | 从这里开始 | 如何生效 |
+| --- | --- | --- |
+| 在 MCP 客户端中直接填写连接参数 | [只用环境变量](#只用环境变量) | 重启服务 |
+| 用一个私有文件管理连接 | [指定 YAML 文件](#yaml) | 更换文件路径时重启 |
+| 为库内所有表统一授权 | [整库权限](#整库权限) | 热重载 YAML |
+| 只允许修改几张表，或禁止访问指定表 | [单库表权限](#单库表权限) | 热重载 YAML |
+| 为同一实例中不同库的表分组授权 | [多库表权限](#多库表权限) | 热重载 YAML |
+| 只开放明确列出的表 | [默认拒绝](#默认拒绝) | 热重载 YAML |
+
+[热重载与错误定位](#工具调用与热重载) · [多连接](#多连接与跨库联查) · [SQL 权限](#写入权限与结构变更) · [表结构查询](#表结构查询) · [查询与返回结果](#查询语句与返回结果) · [代理和 SSH](#代理与跳板机) · [HTTP](#本地服务与令牌认证) · [常见问题](#常见问题) · [字段速查](#环境变量与默认值)
+
+### 开始之前
+
+- 通过 `npx` 启动时需要 Node.js 20+，并启用 npm 可选依赖。运行 `npx -y @acexy/mysql-mcp --version` 检查启动器版本。使用 MySQL 8.x，账号仅授予必要权限。
+- **连接配置（profile）** 以别名区分。`databases.dev` 中的 `dev` 是调用 `sql_execute` 时使用的别名，`database` 才是这份连接可以访问的 MySQL 库名。
+- 可配置 1 至 32 个别名，格式为 `^[a-z][a-z0-9_]{0,47}$`。避开保留名 `http` 和可能冲突的组合，例如 `dev` 与 `dev_ssh`。每份连接独立设置账号、路径、限制和权限。
+- 默认使用 stdio、端口 3306、仅允许 SELECT，默认库取列表首项。所有路径默认关闭 MySQL TLS。远程连接建议设置 `tls: true` 或对应连接的 `TLS_ENABLED`，启用证书校验。
+- 请在本地替换示例值。不要把凭据写入聊天、命令参数、连接描述或版本库。
+
+## 只用环境变量
+
+适合由客户端管理连接参数或注入凭据的场景。**完全移除 `MCP_MYSQL_CONFIG_YAML`**，同一连接下所有库表共用一组操作开关。修改后重启服务。需要热重载或表级权限时，[改用 YAML](#yaml)。
+
+### 单个只读连接
+
+使用 JSON 的客户端可以将下面的 `mysql` 条目合并到现有 `mcpServers` 中，保留其他服务。
+
+```json
+{
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": ["-y", "@acexy/mysql-mcp"],
+      "env": {
+        "MCP_MYSQL_PROFILES": "dev",
+        "MCP_MYSQL_DEV_HOST": "127.0.0.1",
+        "MCP_MYSQL_DEV_DATABASE": "shop_dev",
+        "MCP_MYSQL_DEV_USER": "shop_reader",
+        "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD"
+      }
+    }
+  }
+}
+```
+
+Codex 用户可以改用等效的 TOML 配置。
+
+```toml
+[mcp_servers.mysql]
+command = "npx"
+args = ["-y", "@acexy/mysql-mcp"]
+
+[mcp_servers.mysql.env]
+MCP_MYSQL_PROFILES = "dev"
+MCP_MYSQL_DEV_HOST = "127.0.0.1"
+MCP_MYSQL_DEV_DATABASE = "shop_dev"
+MCP_MYSQL_DEV_USER = "shop_reader"
+MCP_MYSQL_DEV_PASSWORD = "YOUR_DEV_PASSWORD"
+```
+
+别名 `dev` 在变量名中写成 `DEV`。变量值均为字符串，端口也要加引号，布尔值使用小写 `"true"` 或 `"false"`。访问多个库时，将 `MCP_MYSQL_DEV_DATABASE` 改成 `"shop_dev,catalog_dev"`。如果希望省略库名时使用 `catalog_dev`，再设置 `MCP_MYSQL_DEV_DEFAULT_DATABASE` 为 `"catalog_dev"`。
+
+### 调整整个连接的权限
+
+要同时允许查询和更新，将下面的变量加入同一个 `env` 对象。默认的 SELECT 保持开启，INSERT、DELETE 和 DDL 仍然关闭。
+
+```json
+{
+  "MCP_MYSQL_DEV_ALLOW_UPDATE": "true"
+}
+```
+
+如果只允许插入，将 `MCP_MYSQL_DEV_ALLOW_SELECT` 设为 `"false"`，同时将 `MCP_MYSQL_DEV_ALLOW_INSERT` 设为 `"true"`。五项全部关闭会隐藏该连接，至少保留一个可见且启用的连接。更多示例见[多连接与跨库联查](#多连接与跨库联查)和[完整变量表](#环境变量与默认值)。
 
 ## YAML
 
-使用 Node.js 20 或更高版本并启用 npm 可选依赖。运行 `npx -y @acexy/mysql-mcp --version` 验证安装。下面的 Codex 示例只需一个 MySQL MCP 配置变量。服务端忽略其他 MCP 配置变量。路径必须是绝对路径，文件限单个 YAML 文档、最大 1 MiB。文件无效则启动失败。限制文件读写权限，不要提交凭据。
+在客户端注册一次，指向**一份私有 YAML 文件**。使用普通文件的绝对路径，文件只含一个 YAML 文档，最大 1 MiB。请限制文件读写权限。密码按文件中的值读取，YAML 不展开环境变量。
+
+**Codex TOML**
 
 ```toml
 [mcp_servers.mysql]
@@ -21,37 +95,183 @@ args = ["-y", "@acexy/mysql-mcp"]
 MCP_MYSQL_CONFIG_YAML = "/absolute/path/mysql.yaml"
 ```
 
+**JSON 客户端**
+
+```json
+{
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": ["-y", "@acexy/mysql-mcp"],
+      "env": {
+        "MCP_MYSQL_CONFIG_YAML": "/absolute/path/mysql.yaml"
+      }
+    }
+  }
+}
+```
+
+只要设置了 `MCP_MYSQL_CONFIG_YAML`，凭据、连接路径和传输方式等配置就全部从该文件读取。服务不会自动搜索文件。路径为空、文件不可读、键重复或出现未知字段时启动失败。更换路径需要重启。
+
+接下来的四个权限示例都是完整文件，任选一份作为起点。要合并多个连接，把不同别名放在同一个 `databases` 下。
+
+## 整库权限
+
+将使用相同连接参数和默认权限的库放在同一份连接中。下例的开发连接可查询和更新 `shop_dev` 的所有表，生产连接只能查询列出的两个库。
+
 ```yaml
 databases:
   dev:
     host: 127.0.0.1
     database: shop_dev
-    user: shop_reader
+    user: shop_app
     password: "YOUR_DEV_PASSWORD"
+    permissions: [select, update]
   prod:
     host: db.example.com
     database: [orders, users]
+    defaultDatabase: orders
     user: report_reader
     password: "YOUR_PROD_PASSWORD"
     tls: true
+    permissions: [select]
 ```
 
-最少指定 `host`、`database`、`user` 和 `password`。默认端口 3306、只读、MySQL TLS 关闭，默认库取首项。可设置 `description`、`port`、`defaultDatabase`。`permissions` 替换默认权限，可选 `select`、`insert`、`update`、`delete`、`ddl`。空列表隐藏该连接，至少保留一个可用连接。
+| 字段 | 配置方法 |
+| --- | --- |
+| `host`、`database`、`user`、`password` | 每个连接必填。`database` 可写单个库名或多个精确库名组成的列表。 |
+| `defaultDatabase` | 可选，必须属于 `database`。在 `prod` 下，`FROM purchases` 指向 `orders.purchases`。 |
+| `permissions` | 完整替换默认的 `[select]`。例如 `[update]` 只允许更新。 |
+| `description`、`port`、`tls`、`limits`、`proxy`、`ssh` | 可选。嵌套结构与默认值见[字段速查](#环境变量与默认值)。 |
 
-允许 1 至 32 个别名，格式为 `^[a-z][a-z0-9_]{0,47}$`。避开保留名 `http` 和可能与路由字段冲突的组合，例如 `dev` 与 `dev_ssh`。证书、密钥和主机校验文件使用绝对路径。密码直接写入私有文件，YAML 不展开环境变量。连接描述对客户端可见。
+同一连接中的库共享默认权限。若需要不同的整库默认权限，请拆成不同连接。一条 SQL 只能使用一个连接。如果只有部分表需要例外权限，可在支持表级权限的版本中使用下面的分组。
 
-完整参数见[环境变量与 YAML 字段对照](#环境变量与默认值)。启动时先检查 `MCP_MYSQL_CONFIG_YAML`。仅在未设置时读取环境直配，不自动查找文件。路径为空、文件不可读、存在重复键或未知字段都会报错，不回退到环境直配。
+## 单库表权限
 
-使用 HTTP 时，在文件顶层与 `databases` 并列添加以下配置。
+当大部分表的权限相同，只有少数表需要例外时，在 YAML 的连接下添加 `tablePermissions`。连接只有一个库时，`tables` 可以直接写表名列表。
+
+> **兼容性提示**　如果服务提示 `tablePermissions` 是未知字段，请核对客户端实际启动的程序，并使用支持表级权限的服务端。直接删除禁止访问的规则可能扩大数据访问范围。
 
 ```yaml
-transport: http
-http:
-  token: "YOUR_RANDOM_TOKEN"
-  profiles: [dev]
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_app
+    password: "YOUR_DEV_PASSWORD"
+    permissions: [select]
+    tablePermissions:
+      - permissions: [select, update]
+        tables: [orders, order_items]
+      - permissions: [insert]
+        tables: [audit_log]
+      - permissions: []
+        tables: [user_tokens]
 ```
 
-所有令牌持有者都能触发重载。变更传输方式或 HTTP 设置需重启 MCP 服务。新增连接不在 `http.profiles` 中时仍不可见。删除仍在该列表中的别名会导致重载失败。
+**命中权限组时，组内的权限列表完整替换默认权限。** 如果表仍要允许查询，记得在组内保留 `select`。
+
+| 表 | 实际权限 | 生效原因 |
+| --- | --- | --- |
+| `orders`、`order_items` | 查询、更新 | 两张表共用第一组权限。 |
+| `audit_log` | 仅插入 | 组内只写了 `insert`，可以追加记录，不能查询。 |
+| `user_tokens` | 无 | 组内权限列表为空，禁止直接操作。 |
+| `products` 和今后新增的其他表 | 仅查询 | 未列入任何组，继承连接的默认权限。 |
+
+例如，`INSERT INTO audit_log (order_id) SELECT id FROM orders` 需要目标表的 INSERT 和来源表的 SELECT。若子查询读取 `user_tokens`，整条语句都会被拒绝。MySQL 还会检查账号本身的权限。
+
+## 多库表权限
+
+当 `database` 包含多个库时，`tables` 必须按库名分组。同一组权限可以分配给不同库的多张表，默认库也要明确写出库名。
+
+```yaml
+databases:
+  ops:
+    host: db.example.com
+    database: [shop, account]
+    defaultDatabase: shop
+    user: ops_app
+    password: "YOUR_OPS_PASSWORD"
+    tls: true
+    permissions: [select]
+    tablePermissions:
+      - permissions: [select, update]
+        tables:
+          shop: [orders, order_items]
+          account: [delivery_addresses]
+      - permissions: [insert]
+        tables:
+          shop: [audit_log]
+      - permissions: []
+        tables:
+          account: [user_tokens, audit_log]
+```
+
+使用 `ops` 连接并传入 `params: ["42"]`，下面的联查会读取 `shop.orders` 和 `account.users`。前者由权限组明确允许查询，后者继承默认查询权限。
+
+```sql
+SELECT o.id, u.display_name
+FROM orders AS o
+JOIN account.users AS u ON u.id = o.user_id
+WHERE o.id = ?
+```
+
+- `shop.audit_log` 只允许插入，`account.audit_log` 禁止直接操作。不同库中的同名表可以拥有不同权限。
+- 调整 `defaultDatabase` 会改变 SQL 省略库名时的解析结果。权限组仍然指向配置中明确指定的库。
+- 联合更新时请标明赋值目标，例如 `SET o.status = ?`。如果 MCP 无法判断哪张表会被修改，可能返回 `SQL_UNSUPPORTED`。
+
+## 默认拒绝
+
+在连接上设置 `permissions: []`，将允许访问的表逐组列出。新建表在加入权限组之前无法直接访问。只要有一个组授予了操作权限，该连接就会保留。
+
+```yaml
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_app
+    password: "YOUR_DEV_PASSWORD"
+    permissions: []
+    tablePermissions:
+      - permissions: [select]
+        tables: [products, categories]
+      - permissions: [select, insert, update]
+        tables: [orders, order_items]
+```
+
+这里 `products` 只能查询，`orders` 可以查询、插入和更新，其余表禁止直接操作。[表结构查询](#表结构查询)仍可能显示表名、列信息和状态。
+
+### 表权限组通用规则
+
+| 配置项 | 生效规则 |
+| --- | --- |
+| 省略连接的 `permissions` | 默认为 `[select]`。 |
+| 省略 `tablePermissions` 或写成 `[]` | 所有表继承连接默认权限。 |
+| 组内 `permissions` | 必填。列表可包含 `select`、`insert`、`update`、`delete`、`ddl`。空列表禁止操作该组中的表。 |
+| 组内 `tables` | 必填且不能为空。单库可用表名列表，单库和多库都可用库名到表名列表的映射。 |
+| 同一库的同一张表出现在多个组 | 配置校验失败。分组顺序不影响结果，请将所需权限合并到一个组中。 |
+| 连接默认权限和所有组的权限均为空 | 隐藏该连接。至少保留一个可见且启用的连接。 |
+
+表名使用 1 至 64 个字符的精确名称，不加库名前缀、通配符或首尾空白。映射中的库名必须出现在 `database` 中。未知操作、重复声明和空表列表都会导致校验失败。
+
+**请核对表名拼写。** 加载配置时不会检查表是否存在。例外规则中的表名拼错，实际表仍会继承默认权限。删除例外规则也会恢复默认权限。
+
+### 表名大小写
+
+MCP 自动读取 MySQL 实例的 [`lower_case_table_names`](https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html)，无需在 YAML 中设置。SQL 中的库名始终要与配置精确一致。
+
+| MySQL 取值 | 表名匹配 | 示例 |
+| --- | --- | --- |
+| `0` | 区分大小写 | `Orders` 和 `orders` 可分别授权。只配置 `Orders` 时，`orders` 继承默认权限。 |
+| `1` | 以小写存储，查找时忽略大小写 | 配置一次 `Orders` 即可，`orders` 和 `ORDERS` 都命中这条规则。 |
+| `2` | 查找时忽略大小写，存储形式取决于存储引擎 | 权限匹配与 `1` 相同。同一库中不能同时声明 `Orders` 和 `orders`。 |
+
+在模式 `1` 和 `2` 下，启用表权限的连接只支持 ASCII 库名和表名。两个不同库中的同名表仍可分别授权。
+
+- 重载时，若规则存在潜在冲突，MCP 会在切换前核对可连接实例的模式。确认冲突后返回 `RELOAD_FAILED`，在 `issues` 中给出 `TABLE_NAME_CONFLICT` 和声明位置。原版本继续生效。
+- 启动时无需连接。重载时若连接失败或无法读取模式，检查该连接的错误和 `connectionVerified`。每条物理连接首次执行 SQL 前还会核对模式，无法安全匹配时拒绝执行。
+
+只要连接上至少有一项 `select` 授权，即使默认权限为 `[]`，也可以执行 `SELECT 1` 和 `SELECT DATABASE()`。子查询与公用表表达式（CTE）引用的实体表仍逐一检查。
 
 ## 工具调用与热重载
 
@@ -61,32 +281,101 @@ http:
 | `sql_execute` | 必填 `profile`、`sql`，写入和 DDL 另需 `revision`，`params` 可选 | 检查目标库和权限后执行一条语句。使用最近一次成功列举或重载返回的 `profiles[].name` 原值及顶层 `revision` |
 | `reload_database` | `{}`，仅 YAML | 按用户要求热加载 YAML，可新增、移除或更新连接配置，按需重建连接池。不能传入文件名、凭据或权限 |
 
-例如，将 YAML 中的 `dev` 改为 `staging`，保留 `prod`，首次成功重载可返回以下内容。
+### 确认当前权限
+
+1. 调用 `list_database_profiles`，查看 `profiles[].name`、`databases`、`defaultDatabase`、`permissions` 和 `available`。连接探测只验证连通性。
+2. 如果返回了 `tablePermissions`，请同时核对例外规则。返回结果会合并权限相同的表，统一按库名列出，单库也使用映射。操作名使用大写。组内权限为空表示禁止直接访问。
+3. 在允许查询的表上执行一条小查询，例如 `SELECT id FROM orders LIMIT 1`。要验证拒绝规则，可以在[单库示例](#单库表权限)中执行 `SELECT 1 FROM user_tokens LIMIT 0`，该语句不会返回数据行，预期收到 `PERMISSION_DENIED`。收到拒绝后停止操作。
+
+### 应用修改
+
+保存原文件后，请助手用空参数 `{}` 调用 `reload_database`。仅修改文件不会自动生效。
+
+| 返回结果 | 如何处理 |
+| --- | --- |
+| 成功 | 用返回的 `profiles` 和 `revision` 替换缓存。通过 `added`、`updated`、`removed`、`unchanged` 查看变化。 |
+| 成功，但 `connectionVerified: false` | 新配置已经生效，即使所有连接都不可用。逐个检查 `available`、`status` 和 `error`。失败的连接不会回退到旧凭据。 |
+| 校验失败 | 原配置、权限和版本号继续生效。若本次目的是撤权，**撤权尚未生效**。修正文件后再请求重载。 |
+| `RESTART_REQUIRED` | 传输方式或 HTTP 设置发生变化，需要重启服务。 |
+| 调用超时或响应丢失 | 先调用 `list_database_profiles` 确认当前版本，再继续操作。 |
+
+进程启动时随机生成一个正整数作为 `revision`。每次成功重载都会递增，即使文件内容没变。等待连接的旧请求会中止。服务在执行前和每次查询重试前复核版本。已通过最终校验的语句可以按原权限完成，旧连接池在后台排空并关闭。
+
+<details>
+<summary>查看将单库表权限应用到 dev 后的重载响应示例</summary>
+
+请使用实际响应中的版本号，下方数字仅供说明。
 
 ```json
 {
-  "revision": 2,
+  "revision": 42,
   "reloadSupported": true,
   "profiles": [
-    {"name": "prod", "available": false, "error": {"layer": "SSH", "code": "SSH_AUTH_FAILED", "message": "SSH authentication failed.", "hint": "Check the SSH username, authorized keys and authentication methods."}, "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
-    {"name": "staging", "available": true, "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
+    {
+      "name": "dev",
+      "description": "dev",
+      "available": true,
+      "databases": ["shop_dev"],
+      "defaultDatabase": "shop_dev",
+      "permissions": ["SELECT"],
+      "tablePermissions": [
+        {"permissions": ["INSERT"], "tables": {"shop_dev": ["audit_log"]}},
+        {"permissions": ["SELECT", "UPDATE"], "tables": {"shop_dev": ["order_items", "orders"]}},
+        {"permissions": [], "tables": {"shop_dev": ["user_tokens"]}}
+      ]
+    }
   ],
-  "added": ["staging"],
-  "updated": [],
-  "removed": ["dev"],
-  "unchanged": ["prod"],
-  "connectionVerified": false,
+  "added": [],
+  "updated": ["dev"],
+  "removed": [],
+  "unchanged": [],
+  "connectionVerified": true,
   "nextAction": "Use the returned profiles and revision directly for sql_execute. If the target is missing or unavailable, report it without switching profiles."
 }
 ```
 
-直接用 `profiles` 替换旧列表，无需再次列举。进程启动时随机生成正整数 `revision`，示例数值仅供说明，每次成功重载都会递增，即使内容未变。写入和 DDL 必须使用最新版本号。查询可省略入参版本。切换后新请求立即使用新配置，等待连接的旧请求会被唤醒并返回 `CONFIGURATION_CHANGED`。执行和重试前均复核版本。已通过最终校验的语句可以按原权限完成，旧池在后台排空并关闭。配置格式或授权校验失败时保留原配置。若重载调用超时或响应丢失，先调用 `list_database_profiles` 确认当前版本。
+</details>
 
-工具注册不要求数据库在线。同一会话连续执行 SQL 或切换已知连接时，复用最近一次列举或重载返回的列表和版本。语法错误和权限拒绝无需重新列举。
+### 定位重载失败的原因
 
-每个连接池独立缓存探测结果 30 秒，包括成功和失败。并发列举共享正在进行的探测。缓存到期无需主动列举。列举只对没有有效缓存的可见连接池并行执行 Ping，无空闲连接时使用各自的 `connectTimeout`，有空闲连接时限时 3 秒。普通列举的所有探测共享 3 秒总预算。未完成的探测返回 `PROBE_TIMEOUT` 和未知状态，本次超时不写入缓存。重载保留各池独立时限。SQL 执行成功会刷新状态，连接异常会使缓存失效。重载会强制重新探测所有可见连接池。连接池初始化或探测失败的连接返回 `available: false` 和脱敏的 `error`，其他连接仍可使用。仅当所有可见连接探测成功时，重载结果中的 `connectionVerified` 才为真。若 `status` 为 `unknown`，则 `available: false` 表示暂时无法确认，请稍后重查。Ping 只反映当前连通性，不能证明 SQL 权限。
+支持结构化配置诊断的服务端会在错误响应中返回 `issues`。例如，在[单库配置](#单库表权限)第二个权限组的表列表首项再次加入 `orders`，错误中会包含以下字段。
 
-即使所有连接都不可用，有效配置也会在重载后生效，不会回退到旧凭据。网络恢复后，失败状态最多可能保留 30 秒，可等缓存过期后再查看状态。建池失败时，请修正文件或凭据，再重载 YAML 或重启服务。
+```json
+{
+  "layer": "CONFIG",
+  "code": "RELOAD_FAILED",
+  "message": "Previous configuration remains active.",
+  "hint": "Report configuration issues and their locations. Correct the file before another user-requested reload.",
+  "issues": [
+    {
+      "code": "DUPLICATE_TABLE_PERMISSION",
+      "path": "databases.dev.tablePermissions[1].tables[0]",
+      "line": 12,
+      "column": 18,
+      "relatedLine": 10,
+      "message": "Table already assigned to a permission group.",
+      "hint": "Declare the table only once in this database."
+    }
+  ]
+}
+```
+
+路径中的列表下标从 0 开始，行号和列号从 1 开始。请同时查看 `line` 和 `relatedLine`。本例第二组重复声明了第一组的表，请将该表和所需的完整权限保留在一个组中。一次最多返回 20 项问题，`truncated: true` 表示还有更多。文件和语法错误可能只能定位到文档或行号。HTTP 调用者看到的隐藏连接错误详情会受限。
+
+| 问题码 | 修复方法 |
+| --- | --- |
+| `TABLE_DATABASE_REQUIRED` | 多库连接需要[按库名组织表列表](#多库表权限)。 |
+| `TABLE_DATABASE_NOT_ALLOWED` | 对照该连接的 `database` 列表核对库名。 |
+| `UNKNOWN_PERMISSION` / `DUPLICATE_PERMISSION` | 使用支持的五项操作，每项在同一个列表中最多出现一次。 |
+| `EMPTY_TABLE_LIST` / `INVALID_TABLE_NAME` | 至少填写一个精确表名。禁止访问时应设置 `permissions: []`。 |
+| `UNKNOWN_FIELD` / `DUPLICATE_FIELD` | 检查字段拼写、缩进和所属层级，同名键只保留一次。 |
+
+### 连接状态
+
+- 工具注册不要求数据库在线。同一会话连续执行 SQL 或切换已知连接时，复用最近一次列举或重载返回的列表和版本。语法错误和权限拒绝无需重新列举。
+- 每个连接池独立缓存探测结果 30 秒，成功和失败都会缓存，并发列举共享正在进行的探测。SQL 成功会刷新状态，连接失败会使缓存失效。重载会强制重新探测。
+- 普通列举并行探测可见连接，共享 3 秒总时限。新连接使用各自的 `connectTimeout`，有空闲连接时限时 3 秒。重载采用每个连接各自的时限。
+- `status: "unknown"` 表示暂时无法确认状态。共享时限耗尽时返回 `PROBE_TIMEOUT`，不缓存本次超时，可稍后再查。建池失败则需修正配置或凭据后重载或重启。
 
 ## 多连接与跨库联查
 
@@ -131,7 +420,7 @@ http:
 | `prod` | `orders` | `orders`, `users`, `payment` |
 | `reports` | `analytics` | `analytics`, `metrics` |
 
-在生产连接中，`FROM purchases` 指向 `orders.purchases`，同一条 SQL 还可以关联 `users.customers`。即使开发连接能访问 `shop_dev`，生产连接也不能引用它。同一实例上的不同库如果需要不同权限，请拆成独立连接。
+在 `prod` 中，`FROM purchases` 指向 `orders.purchases`，还可以关联 `users.customers`。即使另一份连接可以访问 `shop_dev`，当前连接也不能引用它。不同的整库默认权限需要拆分连接，个别表的例外可用 [YAML 表权限组](#多库表权限)。
 
 ### 对比不同环境的表结构
 
@@ -158,21 +447,7 @@ SHOW CREATE TABLE purchases;
 
 ## 写入权限与结构变更
 
-> `0.1.4` 版新增对 `JSON_TABLE`、`RENAME TABLE`、外键定义、创建分区表、`CREATE TABLE … LIKE` 和 `CREATE TABLE … SELECT` 的支持。
-
-将以下配置加入 `env` 对象并重启。只有 `dev` 会增加 UPDATE 权限，新增、删除和 DDL 仍然关闭。生产连接保持只读。同一连接下的所有库共享一组权限。
-
-```json
-{
-  "MCP_MYSQL_DEV_ALLOW_UPDATE": "true"
-}
-```
-
-开发库使用 `MCP_MYSQL_DEV_` 前缀，生产库将其中的 `DEV` 换成 `PROD`。
-
-YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量与 YAML 字段对照](#环境变量与默认值)。
-
-五项都关闭时，该连接不显示。至少需要保留一个可用连接。组合语句需要同时满足相关权限。写入中包含子查询时还需 SELECT。
+请分别核对**每个读取来源和写入目标**。下表汇总整条语句需要的权限。例如，`INSERT … SELECT` 的目标表需要 INSERT，来源表需要 SELECT。写入中的子查询也需要来源表的 SELECT 权限。
 
 | SQL | 所需权限（省略 `ALLOW_` 前缀） |
 | --- | --- |
@@ -191,6 +466,14 @@ YAML 可在 `dev` 下写 `permissions: [select, update]`。详见[环境变量�
 | 设置 `AUTO_INCREMENT`、`ROW_FORMAT`、`COMMENT`、默认字符集等普通表选项 | DDL |
 | `DROP TABLE`, `TRUNCATE TABLE`, `ALTER TABLE … DROP COLUMN` | DDL + DELETE |
 | `ALTER TABLE` 中的 `MODIFY COLUMN`、`CHANGE COLUMN`、`CONVERT TO CHARACTER SET` 或 `ENGINE` | DDL + DELETE |
+
+### 启用表权限组时的额外检查
+
+- 联合更新和多表删除要求参与关联的表具备 SELECT，每个写入目标还需 UPDATE 或 DELETE。普通单表更新或删除仅涉及自身赋值或条件时，MCP 不额外要求 SELECT。
+- `CREATE TABLE … LIKE` 要求新表名具备 DDL，来源表具备 SELECT。`CREATE TABLE … SELECT` 的目标表还需 INSERT，使用 `REPLACE` 时再加 DELETE。
+- 定义外键时，被引用表需要 SELECT。重命名时，每一对源表名和目标表名都要有 DDL，且两端的实际权限集合必须相同。
+
+### DDL 与语法解析
 
 MCP 会逐项检查复合 `ALTER TABLE` 的每个子句。重新定义列和转换数据可能改变已有值，即使某次变更能保留数据，也需要 DELETE 权限。仅修改列名时可使用 `RENAME COLUMN`。
 
@@ -212,11 +495,15 @@ SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS (v INT PATH '$')) AS j;
 
 遇到无法识别的会话 SQL 模式时，MCP 会拒绝执行。解析时会考虑 `ANSI_QUOTES` 和 `NO_BACKSLASH_ESCAPES`，执行时将 SQL 原文和绑定值分别发送给 MySQL。由于解析器对运算符的解释有差异，启用 `PIPES_AS_CONCAT` 时使用 `||`、启用 `HIGH_NOT_PRECEDENCE` 时使用 `NOT` 的语句会被拒绝。
 
-**授权边界**：MCP 在本地解析单条 SQL，校验直接引用的数据库、操作权限和参数数量。授权库中的表和视图均可访问，不逐表查询元数据。视图可能按定义者权限读取其他库。触发器、外键级联和存储引擎行为由 MySQL 控制。请使用最小权限账号并审查对象定义。每条物理连接首次执行时检查会话并确保开启自动提交。写入结果不明时禁止自动重试，非事务表可能部分生效，重复键等服务端错误也可能附带 `outcomeUnknown: true`。
+### 授权边界
+
+MCP 检查语句直接引用的库、业务对象、操作权限和参数数量。执行前不会逐表探测。视图、触发器、外键级联和存储引擎行为由 MySQL 控制，视图可能按定义者权限读取其他库。请审查这些对象的定义，并使用最小权限账号。
+
+每条物理连接首次执行时检查会话，必要时启用自动提交。非事务表可能发生部分写入。写入结果不明时禁止自动重试。
 
 ## 代理与跳板机
 
-`MCP_MYSQL_PROD_HOST` 始终填写最终 MySQL 主机。把需要的配置组加入同一个 `env` 对象。如果跳板机只能通过 SOCKS5 访问，就把下面两组都加上。文件路径使用绝对路径。
+`host` 或 `MCP_MYSQL_PROD_HOST` 始终填写最终 MySQL 主机。在对应连接下添加 YAML 路由配置，或将相应变量加入 `env` 对象。如果跳板机只能通过 SOCKS5 访问，就把下面两组都加上。文件路径使用绝对路径。
 
 | 启用的配置组 | 连接路径 |
 | --- | --- |
@@ -224,6 +511,34 @@ SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS (v INT PATH '$')) AS j;
 | `PROXY_*` | MCP → Proxy → MySQL |
 | `SSH_*` | MCP → SSH → MySQL |
 | `PROXY_*` + `SSH_*` | MCP → Proxy → SSH → MySQL |
+
+### 同时使用代理和跳板机的 YAML 示例
+
+代理连接 SSH 跳板机，再由跳板机连接 MySQL。TLS 证书需要匹配 MySQL 主机名。请准备 CA 文件、已核验的主机密钥文件以及可用的 SSH Agent。只需一跳时，移除不使用的配置组。
+
+```yaml
+databases:
+  prod:
+    host: db.internal.example.com
+    database: orders
+    user: report_reader
+    password: "YOUR_PROD_PASSWORD"
+    tls:
+      enabled: true
+      caFile: /absolute/path/mysql-ca.pem
+    proxy:
+      type: socks5
+      host: 127.0.0.1
+      port: 1080
+    ssh:
+      host: jump.example.com
+      user: tunnel
+      agent: true
+      knownHosts: /absolute/path/known_hosts
+    limits:
+      queryTimeout: 10s
+      maxRows: 200
+```
 
 ### 代理
 
@@ -257,6 +572,21 @@ SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS (v INT PATH '$')) AS j;
 
 ## 本地服务与令牌认证
 
+### YAML 传输设置
+
+使用 HTTP 时，在文件顶层与 `databases` 并列添加以下配置。
+
+```yaml
+transport: http
+http:
+  token: "YOUR_RANDOM_TOKEN"
+  profiles: [dev]
+```
+
+所有令牌持有者都能触发重载。变更传输方式或 HTTP 设置需重启 MCP 服务。新增连接不在 `http.profiles` 中时仍不可见。删除仍在该列表中的别名会导致重载失败。
+
+### 环境变量设置
+
 使用 Streamable HTTP 时，单独启动服务进程。在该进程的环境中保留多连接示例里的数据库变量，添加以下配置，只开放开发连接。
 
 ```json
@@ -272,6 +602,17 @@ SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS (v INT PATH '$')) AS j;
 监听地址、路径和来源限制见[HTTP 参数](#http)。
 
 ## 表结构查询
+
+当连接具备 SELECT 操作权限时，可以在授权库中执行 `SHOW TABLES`、`SHOW FULL TABLES` 或 `SHOW TABLE STATUS`。即使某张表禁止读取数据，这些命令和下面的元数据查询也可能显示它的**表名、状态和列信息**。例如，可以用一条语句列举默认库中的表。
+
+```sql
+SELECT TABLE_NAME, TABLE_TYPE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = DATABASE()
+ORDER BY TABLE_NAME
+```
+
+直接读取表数据或执行指定表的命令时仍会检查表级权限。`DESC orders`、`SHOW COLUMNS FROM orders`、`SHOW INDEX FROM orders`、`SHOW CREATE TABLE orders` 均需该表的 SELECT 权限。过滤条件里引用的业务表也会逐表检查。
 
 具有 `SELECT` 权限的连接可直接查询下表中的 `information_schema` 元数据，无需把系统库加入配置。每次使用一张表，按当前连接授权库限定范围。例如，向 `sql_execute` 传入以下语句和 `params: ["purchases"]`。
 
@@ -339,6 +680,7 @@ ORDER BY ORDINAL_POSITION
 | --- | --- |
 | `REVISION_REQUIRED` | 写入与 DDL 必须传入目标连接所在列表的顶层版本号。 |
 | `PROBE_TIMEOUT` | 列举连接的 3 秒总预算已用尽，请稍后再检查该连接。 |
+| `TABLE_NAME_CONFLICT` | 如果服务器不区分大小写，请检查库名和表名是否仅大小写不同，或包含非 ASCII 字符。 |
 | `SQL_UNSUPPORTED` | 根据 `hint` 检查语法、会话 SQL 模式或不受支持的语句选项。 |
 | `RESULT_ERROR` | 检查结果预算和返回列数。执行写入和 DDL 前至少需要 96 字节预算。 |
 | `POOL_BUSY` / `HEALTH_CHANGED` | 池已满或探测期间状态变化时无法确认状态，返回 available=false 和原因，不缓存为故障。稍后重查。 |
@@ -353,7 +695,8 @@ ORDER BY ORDINAL_POSITION
 | HTTP 429 | 最多并发处理 32 个已认证请求。按 Retry-After 等待。 |
 | `CONFIGURATION_CHANGED` | 重新列举并确认目标。不要自动重试结果不明的写入。 |
 | `PERMISSION_DENIED` | 停止调用。核对 MCP 环境、数据库范围和操作权限。 |
-| `RELOAD_BUSY` / `RELOAD_FAILED` | 已有重载进行中、两批旧池尚未排空，或文件校验失败。检查原因并确认当前版本。 |
+| `RELOAD_BUSY` | 另一次重载正在进行，或已有两批旧连接池尚未排空。等待后再请求重载。 |
+| `RELOAD_FAILED` | 查看[配置错误详情](#定位重载失败的原因)。校验失败时原配置继续生效。 |
 | `RESTART_REQUIRED` | 传输方式或 HTTP 设置发生变化，需要重启服务。 |
 | MySQL 1045 / 3159 | 分别核对认证与允许的来源，或服务端对安全传输的要求。 |
 | 找不到连接 | 检查当前配置来源、连接别名、权限开关和 HTTP 可见列表。修改 YAML 后重载，修改环境变量后重启。 |
@@ -416,6 +759,7 @@ ORDER BY ORDINAL_POSITION
 | `ALLOW_UPDATE` | `permissions: [update]` | `false` | 修改数据。 |
 | `ALLOW_DELETE` | `permissions: [delete]` | `false` | 删除数据。 |
 | `ALLOW_DDL` | `permissions: [ddl]` | `false` | 支持的表和索引变更。 |
+| — | `tablePermissions` | — | 仅 YAML 支持。按[权限组](#表权限组通用规则)为指定表完整替换默认权限。 |
 
 ### 资源限制
 

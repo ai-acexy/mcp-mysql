@@ -186,7 +186,7 @@ func (g queryTarget) runQueryOnce(ctx context.Context, p config.Profile, input s
 			discard(conn)
 		}
 	}()
-	mode, err := sessionMode(ctx, conn, p.Database)
+	mode, err := sessionMode(ctx, conn, &p)
 	if err != nil {
 		discard(conn)
 		return nil, err

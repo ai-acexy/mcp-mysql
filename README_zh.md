@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ai-acexy/mcp-mysql/main/asserts/mysql-mcp-smile-v2.png" width="160" alt="MySQL MCP 标志，两个方形眼睛和一只弯成微笑的海豚组成对话框里的笑脸">
+  <img src="asserts/mysql-mcp-logo.png" width="160" alt="MySQL MCP 标志，两个方形眼睛和一只弯成微笑的海豚组成对话框里的笑脸">
 </p>
 
 <h1 align="center">MySQL MCP Server</h1>
@@ -11,33 +11,98 @@
 [![PR 检查](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml/badge.svg?event=pull_request)](https://github.com/ai-acexy/mcp-mysql/actions/workflows/package-check.yml)
 [![M8ven 评分](https://m8ven.ai/badge/mcp/ai-acexy-mcp-mysql-e2qpte?v=3467ac14e629787187377f05aaaaf06f)](https://m8ven.ai/mcp/ai-acexy-mcp-mysql-e2qpte?s=readme)
 
-**一个 MCP 服务连接多个 MySQL 实例，按环境控制可访问的数据库和 SQL 权限。**
+**MySQL MCP 让 AI 助手在当前对话中热更新数据库连接，执行前严格检查 SQL 权限，并通过代理、SSH 或两者组合访问内网 MySQL。一个服务最多配置 32 个连接。**
 
-[在 npm 查看](https://www.npmjs.com/package/@acexy/mysql-mcp) · [让 AI 配置](#让-ai-配置) · [手动配置](#快速开始) · [完整配置指南](asserts/configuration.zh-CN.md)
+[快速开始](#快速开始) · [配置指南](asserts/configuration.zh-CN.md) · [npm](https://www.npmjs.com/package/@acexy/mysql-mcp)
 
-## 核心亮点
+## WHY
 
-- **无需重启 Agent 即可热更新** — 修改 [YAML 配置](asserts/configuration.zh-CN.md#yaml)后，调用 `reload_database` 即可在当前会话中增删连接、切换数据库或调整权限。
-- **一个 MCP 服务连接多个实例** — 用一份配置管理 1–32 个连接，分别设置账号、连接池和访问权限。
-- **按连接限定数据库范围** — 每个连接可授权多个库，允许在同一连接的授权范围内跨库联查。
-- **默认只读，按需授权** — 每个连接可独立控制查询、新增、修改、删除和 DDL 权限。
-- **执行前预检 SQL** — 服务在向 MySQL 发送语句前，用 Vitess 解析 SQL，核对直接引用的数据库和所需操作权限。无法确认授权时，服务会拒绝整条语句。例如，`INSERT … SELECT` 需要同时具备新增和查询权限，嵌套子查询中直接引用的库也须在授权范围内。
-- **复杂 SQL 原样执行** — 支持 JOIN、子查询、CTE 和 UNION，通过校验的 SQL 不会被拆分或追加 `LIMIT`。
-- **参数绑定防止值注入** — 用 `?` 和 `params` 单独传值，保留引号、分号、反斜杠、中文和表情符号，无需手动拼接 SQL。
-- **代理与 SSH 隧道** — 支持 SOCKS5、HTTP CONNECT、HTTPS CONNECT 和 SSH，也可[通过代理连接 SSH 跳板机](asserts/configuration.zh-CN.md#代理与跳板机)。
-- **两种传输方式** — 默认使用 stdio，也可通过带令牌认证的本地 Streamable HTTP 服务开放指定连接。
+### 1. 排查还没结束，又要临时加一个库
 
-> **0.1.4 新增** — 在授权范围内查询时可使用 `JSON_TABLE` 和 `JSON_VALUE`。
+你正在让 AI 对比开发和生产的表结构，发现还需要查测试库。不用回去改客户端的 MCP 配置，也不用重新开对话。把测试库写进同一份 YAML，让助手调用 `reload_database`，它便能拿到更新后的连接列表，在原对话里继续。
 
-### 多连接示例
+新增、删除连接，切换地址或账号，调整授权库、读写权限和连接路径，都能用这种方式更新。**保存文件后需要主动触发热重载。** 修改 MCP 传输方式或 HTTP 服务设置仍需重启。 [热重载细节](asserts/configuration.zh-CN.md#工具调用与热重载)
 
-以下三个连接可以在同一服务中使用。
+### 2. 生产库默认只读，只给少数表开放写入
 
-| 连接 | 连接别名 | 授权数据库 | 示例权限 |
-| --- | --- | --- | --- |
-| 开发 | `dev` | `shop_dev` | 查询、新增、修改 |
-| 生产 | `prod` | `shop` | 只读 |
-| 报表 | `reports` | `orders,users` | 只读，可跨库联查 |
+例如你只想让 AI 查询生产实例的 `orders` 库，不允许更新，也不允许读其他库。MCP 在把 SQL 发给 MySQL 之前，检查单条语句直接引用的数据库和所需操作权限。**默认只读**，可按连接单独授权 SELECT、INSERT、UPDATE、DELETE 和 DDL。服务会检查嵌套查询和组合语句涉及的每项权限，无法确认授权就拒绝整条 SQL。
+
+例如，允许 AI 查询商品、更新订单、向审计表追加记录。在支持 [YAML 表权限组](asserts/configuration.zh-CN.md#单库表权限)的服务端，组内权限完整替换指定表的默认权限，未列出的表继续继承默认权限。视图、触发器和外键级联由 MySQL 控制，请使用最小权限账号并了解[授权边界](asserts/configuration.zh-CN.md#写入权限与结构变更)。
+
+### 3. 能到代理，却不能直接连数据库或跳板机
+
+本地库可以直连，受限网络里的库可以走 SOCKS5、HTTP CONNECT、HTTPS CONNECT 或 SSH；如果本机只能经代理访问跳板机，不用另起 SSH 转发进程，直接在同一连接里把两段拼起来：
+
+`MySQL MCP → 代理 → SSH 跳板机 → MySQL`
+
+路由连接失败时不会自动退回直连。生产环境请配置 SSH 主机密钥校验，并根据链路启用 MySQL TLS；代理或 SSH 不会自动加密数据库最后一跳。[代理与 SSH 配置](asserts/configuration.zh-CN.md#代理与跳板机)
+
+### 4. 有多套环境，但不想每个库配一个 MCP
+
+开发、测试、生产、报表都可以放在一份 YAML 里。一个 MCP 进程最多管理 **32 个命名连接（profile）**，每个连接独立设置账号、网络路径、连接池和权限。让 AI 用 `dev` 准备测试数据、用 `prod` 只读排查、用 `reports` 做报表，不用在客户端登记三套 MCP。
+
+上限按连接配置计，不是按 schema 计。同一个连接可授权同一 MySQL 实例的多个库，但不支持一条 SQL 跨实例 JOIN。[多连接与跨库联查](asserts/configuration.zh-CN.md#多连接与跨库联查)
+
+## 快速开始
+
+希望直接在客户端填写参数，可以使用[只用环境变量的 JSON 或 TOML 示例](asserts/configuration.zh-CN.md#只用环境变量)。需要热重载或表级权限时，按下面的步骤配置 YAML。
+
+### 先准备一份私有 YAML
+
+需要 Node.js 20+，并启用 npm 可选依赖。用 MySQL 8.x 和最小权限账号。将下方内容保存为本机私有文件，例如 `$HOME/.config/mysql-mcp/databases.yaml`，按实际情况填写。不要提交真实凭据。
+
+```yaml
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_reader
+    password: "YOUR_DEV_PASSWORD"
+```
+
+### 给 Agent 注册一次
+
+以下是 macOS/Linux 命令。选择你的客户端，把路径改成上一步文件的绝对路径。命令只注册 YAML 路径，不把数据库密码写进客户端配置。
+
+**Codex**
+
+```sh
+codex mcp add mysql --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/databases.yaml" -- npx -y @acexy/mysql-mcp
+```
+
+**Claude Code**（`local`：仅当前项目、当前用户）
+
+```sh
+claude mcp add --scope local --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/databases.yaml" --transport stdio mysql -- npx -y @acexy/mysql-mcp
+```
+
+**Claude Desktop / 兼容 JSON 的客户端**：展开下方示例，将 `mysql` 条目合并进现有 `mcpServers`。
+
+<details>
+<summary>查看 YAML 模式 JSON 配置</summary>
+
+```json
+{
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@acexy/mysql-mcp"
+      ],
+      "env": {
+        "MCP_MYSQL_CONFIG_YAML": "/absolute/path/databases.yaml"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+### 验证连接并试一次热重载
+
+首次在客户端加载 MCP 后，先请助手列出连接，再用 `dev` 执行 `SELECT DATABASE()`。之后在同一份 YAML 里增加一个连接，让助手调用 `reload_database` 并检查新连接状态。日常改数据库连接时，不需要再运行注册命令。
 
 ## 让 AI 配置
 
@@ -51,105 +116,19 @@ Start with read-only access. Ask for missing connection details, then list autho
 
 如果助手无法打开链接，请将[英文配置提示词](asserts/agent-setup.md)全文复制给它。
 
-## 运行要求
-
-- macOS 或 Linux（x64、ARM64），或 Windows x64。在 Windows 上连接 SSH 时请使用私钥文件，暂不支持 Windows 原生 SSH Agent 命名管道。
-- MySQL 8.x，使用 `utf8mb4`。建议使用最小权限的专用账号。
-
-**授权边界**：MCP 检查 SQL 直接引用的数据库和操作权限。授权库内的视图可以查询。视图读取的其他库、触发器和外键级联由 MySQL 控制，请审查对象定义及账号权限。
-
-## 快速开始
-
-两种配置方式都支持多连接和按连接授权。需要在会话中更新连接时，选 **YAML 配置文件**。由客户端管理连接参数时，选 **环境变量直配**，修改后重启 MCP 服务。
-
-使用 Node.js 20 或更高版本，启用 npm 可选依赖。运行 `npx -y @acexy/mysql-mcp --version` 验证安装。npm 会自动选择当前平台的二进制文件。
-
-所有连接路径默认关闭 MySQL TLS。远程连接建议设置 `tls: true` 或 `MCP_MYSQL_DEV_TLS_ENABLED = "true"`。即使使用 SSH 或 HTTPS 代理，最后一跳也可能未加密。
-
-### YAML 配置文件
-
-在 Codex 的 `config.toml` 中填写私有配置文件的绝对路径。
-
-```toml
-[mcp_servers.mysql]
-command = "npx"
-args = ["-y", "@acexy/mysql-mcp"]
-
-[mcp_servers.mysql.env]
-MCP_MYSQL_CONFIG_YAML = "/absolute/path/mysql.yaml"
-```
-
-```yaml
-databases:
-  dev:
-    host: 127.0.0.1
-    database: shop_dev
-    user: shop_reader
-    password: "YOUR_DEV_PASSWORD"
-```
-
-只需这一个 MCP 配置变量。服务端忽略其他 MCP 配置，路径为空或文件无效时启动失败，不回退到环境直配。初次启动后，调用 `list_database_profiles` 查看可用环境和版本。编辑文件后，明确要求助手执行 `reload_database`。成功时即可使用返回的完整列表和新版本，无需重启客户端。
-
-### 环境变量直配
-
-省略 `MCP_MYSQL_CONFIG_YAML`，从以下两个客户端示例中任选一个。替换库名和账号，在私有配置中提供密码。
-
-#### Codex
-
-将以下内容加入 `config.toml`。示例在本机私有配置中直接填写测试密码。如果配置会被共享，请删除密码行，在 `[mcp_servers.mysql]` 下添加 `env_vars = ["MCP_MYSQL_DEV_PASSWORD"]`，并在启动 Codex 的环境中设置该变量。
-
-```toml
-[mcp_servers.mysql]
-command = "npx"
-args = ["-y", "@acexy/mysql-mcp"]
-
-[mcp_servers.mysql.env]
-MCP_MYSQL_PROFILES = "dev"
-MCP_MYSQL_DEV_HOST = "127.0.0.1"
-MCP_MYSQL_DEV_DATABASE = "shop_dev"
-MCP_MYSQL_DEV_USER = "shop_reader"
-MCP_MYSQL_DEV_PASSWORD = "YOUR_DEV_PASSWORD"
-```
-
-#### Claude Desktop 等使用 JSON 的客户端
-
-将下面的 `mysql` 条目合并到客户端的 `mcpServers` 中。请在本机填写密码，勿将真实凭据提交到版本库。
-
-```json
-{
-  "mcpServers": {
-    "mysql": {
-      "command": "npx",
-      "args": ["-y", "@acexy/mysql-mcp"],
-      "env": {
-        "MCP_MYSQL_PROFILES": "dev",
-        "MCP_MYSQL_DEV_HOST": "127.0.0.1",
-        "MCP_MYSQL_DEV_DATABASE": "shop_dev",
-        "MCP_MYSQL_DEV_USER": "shop_reader",
-        "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD"
-      }
-    }
-  }
-}
-```
-
-### 验证连接
-
-首次配置后启动 MCP 服务，确认客户端能发现[对应工具](#mcp-工具)，然后让助手执行一次只读查询。
-
-> 用 dev 连接查看当前数据库，并列出其中的表。
-
-你应该能看到 `shop_dev` 和它的表。
-
-### 添加更多连接
-
-YAML 模式下，在 `databases` 中增加连接后调用 `reload_database`。环境变量模式下，在 `MCP_MYSQL_PROFILES` 中用逗号列出需要的别名，例如 `dev,test,prod,reports`。每个别名单独配置主机、库名和账号，例如测试环境使用 `MCP_MYSQL_TEST_` 前缀。查看[多连接完整配置](asserts/configuration.zh-CN.md#多连接与跨库联查)。
-
-所有连接默认只读。开放写入前请先查看[写入条件](asserts/configuration.zh-CN.md#写入权限与结构变更)。
-
 ## 使用指南
 
-[打开完整中文配置指南](asserts/configuration.zh-CN.md)
+[完整中文配置指南](asserts/configuration.zh-CN.md) · [English](asserts/configuration.md)
+
+| 配置专题 | 示例场景 |
+| --- | --- |
+| [只用环境变量](asserts/configuration.zh-CN.md#只用环境变量) | 在 JSON 或 TOML 中直接配置只读连接。 |
+| [指定 YAML 文件](asserts/configuration.zh-CN.md#yaml) | 在客户端指定私有文件路径，后续按需热重载。 |
+| [整库权限](asserts/configuration.zh-CN.md#整库权限) | 开发库允许更新，生产库只读。 |
+| [单库表权限](asserts/configuration.zh-CN.md#单库表权限) | 为同一个库中的一批表设置例外权限。 |
+| [多库表权限](asserts/configuration.zh-CN.md#多库表权限) | 跨库共用权限组，或为不同库的同名表分别授权。 |
+| [默认拒绝](asserts/configuration.zh-CN.md#默认拒绝) | 只开放明确列出的表。 |
+| [热重载错误定位](asserts/configuration.zh-CN.md#定位重载失败的原因) | 根据字段路径和行号查找冲突规则。 |
 
 - [多连接与跨库联查](asserts/configuration.zh-CN.md#多连接与跨库联查)
 - [写入权限与 DDL 限制](asserts/configuration.zh-CN.md#写入权限与结构变更)
@@ -157,10 +136,15 @@ YAML 模式下，在 `databases` 中增加连接后调用 `reload_database`。�
 - [Streamable HTTP 与身份认证](asserts/configuration.zh-CN.md#本地服务与令牌认证)
 - [环境变量、YAML 字段与默认值](asserts/configuration.zh-CN.md#环境变量与默认值)
 - [查询语句与返回结果](asserts/configuration.zh-CN.md#查询语句与返回结果)
-- [YAML 配置与热重载](asserts/configuration.zh-CN.md#yaml)
 - [常见问题](asserts/configuration.zh-CN.md#常见问题)
 
-具有 `SELECT` 权限的连接可使用 [information_schema 查询表结构](asserts/configuration.zh-CN.md#表结构查询)，范围限定在该连接的授权库内。
+具有 SELECT 权限的连接可在授权库内[查询表结构](asserts/configuration.zh-CN.md#表结构查询)。可以看到表名，仍可能没有读取表数据的权限。
+
+## 运行方式与配置更新
+
+默认使用 stdio。也可使用[仅监听回环地址的 Streamable HTTP](asserts/configuration.zh-CN.md#本地服务与令牌认证)，通过 Bearer 令牌开放指定连接。同一令牌的持有者共享权限。
+
+修改 YAML 后调用 `reload_database`，即可在不重启 MCP 服务的情况下增删连接或调整数据库范围和 SQL 权限。重载成功表示有效配置已生效，不保证每个数据库都能连通，请查看各连接的状态。环境变量直配和 HTTP 传输设置变更需要重启服务。
 
 ## MCP 工具
 

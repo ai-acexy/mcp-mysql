@@ -18,7 +18,7 @@ import (
 type Permissions struct{ Select, Insert, Update, Delete, DDL bool }
 
 func (p Permissions) Names() []string {
-	var names []string
+	names := []string{}
 	for _, op := range []struct {
 		name string
 		on   bool
@@ -68,9 +68,15 @@ type reader struct {
 	err    error
 }
 
+type settingError struct{ key, hint string }
+
+func (e *settingError) Error() string {
+	return "invalid or conflicting variable " + e.key + ": " + e.hint
+}
+
 func (r *reader) invalid(k string) {
 	if r.err == nil {
-		r.err = fmt.Errorf("invalid or conflicting variable %s%s", r.base, k)
+		r.err = &settingError{r.base + k, "Check the expected format and related settings."}
 	}
 }
 func (r *reader) get(k, def string) string {
@@ -96,30 +102,30 @@ func (r *reader) secret(k string) string {
 }
 func (r *reader) flag(k string, def bool) bool {
 	v := r.get(k, strconv.FormatBool(def))
-	if v != "true" && v != "false" {
-		r.invalid(k)
+	if v != "true" && v != "false" && r.err == nil {
+		r.err = &settingError{r.base + k, "Use true or false."}
 	}
 	return v == "true"
 }
 func (r *reader) number(k string, def int) int {
 	s := r.get(k, strconv.Itoa(def))
 	n, err := strconv.ParseUint(s, 10, 31)
-	if err != nil || n == 0 {
-		r.invalid(k)
+	if (err != nil || n == 0) && r.err == nil {
+		r.err = &settingError{r.base + k, "Supply a positive decimal integer."}
 	}
 	return int(n)
 }
 func (r *reader) duration(k, def string) time.Duration {
 	d, err := time.ParseDuration(r.get(k, def))
-	if err != nil || d <= 0 {
-		r.invalid(k)
+	if (err != nil || d <= 0) && r.err == nil {
+		r.err = &settingError{r.base + k, "Use a positive duration such as 5s or 1m."}
 	}
 	return d
 }
 func (r *reader) path(k string) string {
 	s := r.get(k, "")
-	if s != "" && !filepath.IsAbs(s) {
-		r.invalid(k)
+	if s != "" && !filepath.IsAbs(s) && r.err == nil {
+		r.err = &settingError{r.base + k, "Use an absolute file path."}
 	}
 	return s
 }
@@ -163,12 +169,12 @@ func (r *reader) profile(name string) Profile {
 		{"QUERY_TIMEOUT", "30m", p.QueryTimeout > 30*time.Minute},
 	} {
 		if limit.exceeded && r.err == nil {
-			r.err = fmt.Errorf("%s%s exceeds maximum %s", r.base, limit.field, limit.max)
+			r.err = &settingError{r.base + limit.field, "Value exceeds maximum " + limit.max + "."}
 		}
 	}
 	p.TLSEnabled = r.flag("TLS_ENABLED", p.CAFile != "" || p.TLSServerName != "")
-	if !slices.Contains(dbs, p.Database) {
-		r.invalid("DEFAULT_DATABASE")
+	if !slices.Contains(dbs, p.Database) && r.err == nil {
+		r.err = &settingError{r.base + "DEFAULT_DATABASE", "Select a database declared in this profile."}
 	}
 	pr := Proxy{Type: r.get("PROXY_TYPE", ""), User: r.get("PROXY_USER", ""), PasswordEnv: r.secret("PROXY_PASSWORD")}
 	h, port := r.get("PROXY_HOST", ""), r.get("PROXY_PORT", "")
@@ -203,10 +209,10 @@ func read(env []string) (Config, error) {
 			values[k] = v
 		}
 	}
-	return parseSettings(values)
+	return parseSettings(values, nil)
 }
 
-func parseSettings(values map[string]string) (Config, error) {
+func parseSettings(values map[string]string, rules map[string]TablePermissions) (Config, error) {
 	r := reader{base: prefix, values: values, used: map[string]bool{}}
 	transport := r.get("TRANSPORT", "stdio")
 	names, err := list(r.get("PROFILES", ""))
@@ -218,7 +224,14 @@ func parseSettings(values map[string]string) (Config, error) {
 		if name == "http" || !alias.MatchString(name) {
 			return Config{}, errors.New("invalid profile alias")
 		}
-		cfg.Profiles[name] = r.profile(name)
+		p := r.profile(name)
+		p.TablePermissions = rules[name]
+		if len(p.TablePermissions) > 0 {
+			// 每个策略版本只汇总一次，避免在每条 SQL 的预检和终检遍历全部配置。
+			ops := p.Operations()
+			p.available = &ops
+		}
+		cfg.Profiles[name] = p
 	}
 	if r.err != nil {
 		return Config{}, r.err
@@ -276,7 +289,7 @@ func parseSettings(values map[string]string) (Config, error) {
 		}
 	}
 	for name, p := range cfg.Profiles {
-		if p.Allow == (Permissions{}) {
+		if p.Operations() == (Permissions{}) {
 			delete(cfg.Profiles, name)
 		}
 	}
