@@ -21,13 +21,13 @@
 
 你正在让 AI 对比开发和生产的表结构，发现还需要查测试库。不用回去改客户端的 MCP 配置，也不用重新开对话。把测试库写进同一份 YAML，让助手调用 `reload_database`，它便能拿到更新后的连接列表，在原对话里继续。
 
-新增、删除连接，切换地址或账号，调整授权库、读写权限和连接路径，都能用这种方式更新。**热重载需要显式触发，不是自动监听文件；改 MCP 传输或 HTTP 服务设置仍需重启。** [热重载细节](asserts/configuration.zh-CN.md#工具调用与热重载)
+新增、删除连接，切换地址或账号，调整授权库、读写权限和连接路径，都能用这种方式更新。**保存文件后需要主动触发热重载。** 修改 MCP 传输方式或 HTTP 服务设置仍需重启。 [热重载细节](asserts/configuration.zh-CN.md#工具调用与热重载)
 
-### 2. 只让 AI 查生产库，别靠提示词约束它
+### 2. 生产库默认只读，只给少数表开放写入
 
-例如你只想让 AI 查询生产实例的 `orders` 库，不允许更新，也不允许读其他库。MCP 在把 SQL 发给 MySQL 之前，检查单条语句直接引用的数据库和所需操作权限。**默认只读**，可按连接单独授权 SELECT、INSERT、UPDATE、DELETE 和 DDL。嵌套查询也会检查；组合语句必须具备涉及的每项权限；无法确认授权就拒绝整条 SQL。
+例如你只想让 AI 查询生产实例的 `orders` 库，不允许更新，也不允许读其他库。MCP 在把 SQL 发给 MySQL 之前，检查单条语句直接引用的数据库和所需操作权限。**默认只读**，可按连接单独授权 SELECT、INSERT、UPDATE、DELETE 和 DDL。服务会检查嵌套查询和组合语句涉及的每项权限，无法确认授权就拒绝整条 SQL。
 
-这是服务端执行的限制，不是让 AI 自觉遵守的提示词。它也不是万能沙箱：视图、触发器、外键级联由 MySQL 控制，生产环境仍应使用最小权限账号。[SQL 预检与权限边界](asserts/configuration.zh-CN.md#写入权限与结构变更)
+例如，允许 AI 查询商品、更新订单、向审计表追加记录。在支持 [YAML 表权限组](asserts/configuration.zh-CN.md#单库表权限)的服务端，组内权限完整替换指定表的默认权限，未列出的表继续继承默认权限。视图、触发器和外键级联由 MySQL 控制，请使用最小权限账号并了解[授权边界](asserts/configuration.zh-CN.md#写入权限与结构变更)。
 
 ### 3. 能到代理，却不能直接连数据库或跳板机
 
@@ -44,6 +44,8 @@
 上限按连接配置计，不是按 schema 计。同一个连接可授权同一 MySQL 实例的多个库，但不支持一条 SQL 跨实例 JOIN。[多连接与跨库联查](asserts/configuration.zh-CN.md#多连接与跨库联查)
 
 ## 快速开始
+
+希望直接在客户端填写参数，可以使用[只用环境变量的 JSON 或 TOML 示例](asserts/configuration.zh-CN.md#只用环境变量)。需要热重载或表级权限时，按下面的步骤配置 YAML。
 
 ### 先准备一份私有 YAML
 
@@ -116,7 +118,17 @@ Start with read-only access. Ask for missing connection details, then list autho
 
 ## 使用指南
 
-[打开完整中文配置指南](asserts/configuration.zh-CN.md)
+[完整中文配置指南](asserts/configuration.zh-CN.md) · [English](asserts/configuration.md)
+
+| 配置专题 | 示例场景 |
+| --- | --- |
+| [只用环境变量](asserts/configuration.zh-CN.md#只用环境变量) | 在 JSON 或 TOML 中直接配置只读连接。 |
+| [指定 YAML 文件](asserts/configuration.zh-CN.md#yaml) | 在客户端指定私有文件路径，后续按需热重载。 |
+| [整库权限](asserts/configuration.zh-CN.md#整库权限) | 开发库允许更新，生产库只读。 |
+| [单库表权限](asserts/configuration.zh-CN.md#单库表权限) | 为同一个库中的一批表设置例外权限。 |
+| [多库表权限](asserts/configuration.zh-CN.md#多库表权限) | 跨库共用权限组，或为不同库的同名表分别授权。 |
+| [默认拒绝](asserts/configuration.zh-CN.md#默认拒绝) | 只开放明确列出的表。 |
+| [热重载错误定位](asserts/configuration.zh-CN.md#定位重载失败的原因) | 根据字段路径和行号查找冲突规则。 |
 
 - [多连接与跨库联查](asserts/configuration.zh-CN.md#多连接与跨库联查)
 - [写入权限与 DDL 限制](asserts/configuration.zh-CN.md#写入权限与结构变更)
@@ -124,10 +136,9 @@ Start with read-only access. Ask for missing connection details, then list autho
 - [Streamable HTTP 与身份认证](asserts/configuration.zh-CN.md#本地服务与令牌认证)
 - [环境变量、YAML 字段与默认值](asserts/configuration.zh-CN.md#环境变量与默认值)
 - [查询语句与返回结果](asserts/configuration.zh-CN.md#查询语句与返回结果)
-- [YAML 配置](asserts/configuration.zh-CN.md#yaml)
 - [常见问题](asserts/configuration.zh-CN.md#常见问题)
 
-具有 `SELECT` 权限的连接可使用 [information_schema 查询表结构](asserts/configuration.zh-CN.md#表结构查询)，范围限定在该连接的授权库内。
+具有 SELECT 权限的连接可在授权库内[查询表结构](asserts/configuration.zh-CN.md#表结构查询)。可以看到表名，仍可能没有读取表数据的权限。
 
 ## 运行方式与配置更新
 

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/ai-acexy/mcp-mysql/internal/query"
 	"github.com/ai-acexy/mcp-mysql/internal/route"
 	"github.com/go-sql-driver/mysql"
@@ -51,12 +52,14 @@ var mysqlProblems = map[uint16]struct{ layer, code, hint string }{
 
 // Cache and expose only sanitized fields. Keep driver errors, proxy responses, addresses and file paths private.
 type diagnostic struct {
-	Layer          string `json:"layer"`
-	Code           string `json:"code"`
-	Message        string `json:"message"`
-	Hint           string `json:"hint"`
-	MySQLCode      uint16 `json:"mysqlCode,omitempty"`
-	SQLState       string `json:"sqlState,omitempty"`
+	Layer          string         `json:"layer"`
+	Code           string         `json:"code"`
+	Message        string         `json:"message"`
+	Hint           string         `json:"hint"`
+	MySQLCode      uint16         `json:"mysqlCode,omitempty"`
+	SQLState       string         `json:"sqlState,omitempty"`
+	Issues         []config.Issue `json:"issues,omitempty"`
+	Truncated      bool           `json:"truncated,omitempty"`
 	connectFailed  bool
 	RetryCount     int  `json:"retryCount,omitempty"`
 	OutcomeUnknown bool `json:"outcomeUnknown,omitempty"`

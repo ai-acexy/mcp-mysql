@@ -21,13 +21,13 @@
 
 Your assistant is comparing development and production schemas when you realize it also needs staging. Instead of changing your client's MCP registration or starting a new chat, add staging to the same YAML file and ask the assistant to call `reload_database`. It gets the updated profile list and can keep working in the same conversation.
 
-Use the same workflow to add or remove connections, switch hosts or credentials, or change allowed databases, permissions, and routes. **Reload is explicit, not a file watcher.** Changes to MCP transport or HTTP server settings still require a restart. [Reload behavior](asserts/configuration.md#tool-calls-and-reload)
+Use the same workflow to add or remove connections, switch hosts or credentials, or change allowed databases, permissions, and routes. **Ask the assistant to reload after saving the file.** Changes to MCP transport or HTTP server settings still require a restart. [Reload behavior](asserts/configuration.md#tool-calls-and-reload)
 
-### 2. You want production reads, not a prompt asking the AI to behave
+### 2. You want read-only production access with a few exceptions
 
 Suppose an assistant may query the production `orders` database but cannot change it or read other databases. Before sending SQL to MySQL, the server checks the databases directly referenced by that statement and the operations it needs. **Profiles are read-only by default.** Grant SELECT, INSERT, UPDATE, DELETE, or DDL per profile. Nested queries are checked, compound operations need all applicable permissions, and the server rejects the entire statement when it cannot verify access.
 
-The server enforces these rules; they are not prompt instructions. They are not a universal sandbox either: MySQL controls views, triggers, and cascades. Keep the database account least-privileged. [SQL checks and permission boundaries](asserts/configuration.md#sql-permissions)
+For example, let the assistant read a catalog, update orders and append audit records. On servers that support [YAML table groups](asserts/configuration.md#table-permissions-in-one-database), each group replaces the default permissions for its tables. Unlisted tables inherit the default. MySQL controls access through views, triggers and cascades. Use a least-privilege account and review the [permission boundaries](asserts/configuration.md#sql-permissions).
 
 ### 3. You can reach a proxy, but not the database or jump host directly
 
@@ -44,6 +44,8 @@ Keep development, staging, production, and reporting in a single YAML file. One 
 The limit counts profiles, not schemas. A profile can authorize multiple databases on one instance, but a single SQL statement cannot join across instances. [Multiple profiles and databases](asserts/configuration.md#multiple-connections-and-databases)
 
 ## Quick start
+
+For a setup without a file, use the [environment-only JSON or TOML examples](asserts/configuration.md#environment-variables-only). For live reload or table rules, follow the YAML setup below.
 
 ### Create a private YAML file first
 
@@ -117,7 +119,17 @@ If your assistant cannot open links, paste the [full setup prompt](asserts/agent
 
 ## Documentation
 
-[Open the full configuration guide](asserts/configuration.md)
+[Full configuration guide](asserts/configuration.md) · [简体中文](asserts/configuration.zh-CN.md)
+
+| Configuration | Example |
+| --- | --- |
+| [Environment variables only](asserts/configuration.md#environment-variables-only) | Configure a read-only profile in JSON or TOML. |
+| [YAML file](asserts/configuration.md#yaml) | Point the client at a private file and reload changes. |
+| [Whole-database permissions](asserts/configuration.md#whole-database-permissions) | Allow updates in development and reads in production. |
+| [One database](asserts/configuration.md#table-permissions-in-one-database) | Give a group of tables different permissions. |
+| [Multiple databases](asserts/configuration.md#table-permissions-across-databases) | Share a rule across databases or give same-named tables different permissions. |
+| [Deny by default](asserts/configuration.md#deny-by-default) | Grant access only to listed tables. |
+| [Reload diagnostics](asserts/configuration.md#fix-a-rejected-reload) | Find conflicting rules by line and field path. |
 
 - [Multiple connections and cross-database joins](asserts/configuration.md#multiple-connections-and-databases)
 - [Write permissions and DDL requirements](asserts/configuration.md#sql-permissions)
@@ -125,11 +137,9 @@ If your assistant cannot open links, paste the [full setup prompt](asserts/agent
 - [Streamable HTTP and authentication](asserts/configuration.md#streamable-http)
 - [Environment variables, YAML fields and defaults](asserts/configuration.md#environment-variables)
 - [SQL and results](asserts/configuration.md#sql-and-results)
-- [YAML configuration](asserts/configuration.md#yaml)
 - [Troubleshooting](asserts/configuration.md#troubleshooting)
 
-Profiles with `SELECT` permission can [inspect schema metadata](asserts/configuration.md#schema-inspection) within their
-authorized databases.
+Profiles with SELECT can [inspect schema metadata](asserts/configuration.md#schema-inspection) in authorized databases. Visible table names can include tables whose data the profile cannot read.
 
 ## Transports and configuration updates
 

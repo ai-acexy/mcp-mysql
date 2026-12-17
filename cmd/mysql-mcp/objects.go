@@ -9,16 +9,21 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/go-sql-driver/mysql"
 )
 
 // Check each physical connection once. Tools reject USE, SET and other session changes.
-func sessionMode(ctx context.Context, conn *sql.Conn, database string) (string, error) {
+func sessionMode(ctx context.Context, conn *sql.Conn, p *config.Profile) (string, error) {
 	var mode string
 	var initialized bool
 	err := conn.Raw(func(c any) error {
 		session := c.(*sessionConn)
 		mode, initialized = session.mode, session.initialized
+		if session.folded != nil {
+			p.TablePermissions = session.folded
+			p.FoldTableNames = true
+		}
 		return nil
 	})
 	if err != nil || initialized {
@@ -27,12 +32,24 @@ func sessionMode(ctx context.Context, conn *sql.Conn, database string) (string, 
 	var name, charset, connectionCharset, version string
 	var auto bool
 	const inspect = "SELECT @@SESSION.sql_mode,DATABASE(),@@character_set_client,@@character_set_connection,VERSION(),@@SESSION.autocommit"
-	err = conn.QueryRowContext(ctx, inspect).Scan(&mode, &name, &charset, &connectionCharset, &version, &auto)
+	query := inspect
+	var lower int
+	fields := []any{&mode, &name, &charset, &connectionCharset, &version, &auto}
+	if len(p.TablePermissions) > 0 {
+		query += ",@@lower_case_table_names"
+		fields = append(fields, &lower)
+	}
+	err = conn.QueryRowContext(ctx, query).Scan(fields...)
 	if err != nil {
 		return "", databaseError("initialize session", err)
 	}
-	if err = sessionError(name == database, charset, connectionCharset, version); err != nil {
+	if err = sessionError(name == p.Database, charset, connectionCharset, version); err != nil {
 		return "", err
+	}
+	if lower != 0 {
+		if lower < 1 || lower > 2 || !p.FoldTables() {
+			return "", problem("CONFIG", "TABLE_NAME_CONFLICT", "Cannot match table rules under server case folding.", "Use distinct ASCII database and table names on a case-insensitive server.")
+		}
 	}
 	if !auto {
 		if _, err = conn.ExecContext(ctx, "SET SESSION autocommit=1"); err != nil {
@@ -42,6 +59,9 @@ func sessionMode(ctx context.Context, conn *sql.Conn, database string) (string, 
 	err = conn.Raw(func(c any) error {
 		session := c.(*sessionConn)
 		session.mode, session.initialized = mode, true
+		if p.FoldTableNames {
+			session.folded = p.TablePermissions
+		}
 		return nil
 	})
 	return mode, err

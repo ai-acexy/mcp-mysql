@@ -38,27 +38,28 @@ func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
 	if end <= 0 || end > 8 {
 		return nil
 	}
+	allow := p.Operations()
 	op := strings.ToUpper(text[:end])
 	switch op {
 	case "SELECT", "SHOW", "EXPLAIN", "DESC", "DESCRIBE":
-		if !p.Allow.Select {
+		if !allow.Select {
 			return missing("SELECT")
 		}
 		return nil
 	case "INSERT", "REPLACE":
-		if !p.Allow.Insert {
+		if !allow.Insert {
 			return missing("INSERT")
 		}
 	case "DELETE":
-		if !p.Allow.Delete {
+		if !allow.Delete {
 			return missing("DELETE")
 		}
 	case "UPDATE":
-		if !p.Allow.Update {
+		if !allow.Update {
 			return missing("UPDATE")
 		}
 	case "CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME":
-		if !p.Allow.DDL {
+		if !allow.DDL {
 			return missing("DDL")
 		}
 	default:
@@ -74,7 +75,8 @@ func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
 var parser, parserErr = ast.New(ast.Options{MySQLServerVersion: "8.4.0"})
 
 func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, error) {
-	input, markers, err := parserInput(sql, modes)
+	a := authorization{profile: p}
+	input, markers, err := a.parserInput(sql, modes)
 	if err != nil {
 		return Plan{}, unsupported(err.Error())
 	}
@@ -93,14 +95,19 @@ func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, err
 	if markers != len(params) {
 		return Plan{}, &Rejection{"INVALID_PARAMS", "Supply one string parameter per placeholder in SQL order."}
 	}
-	a := authorization{databases: p.Databases, metadata: metadataSource(stmt)}
+	a.metadata = metadataSource(stmt)
 	if err := a.statement(stmt); err != nil {
 		return Plan{}, err
+	}
+	if len(p.TablePermissions) > 0 {
+		if err := a.tableStatement(stmt); err != nil {
+			return Plan{}, err
+		}
 	}
 	if err := ast.Walk(a.visit, stmt); err != nil {
 		return Plan{}, err
 	}
-	if err := a.permissions(p.Allow); err != nil {
+	if err := checkPermissions(a.need, p.Operations()); err != nil {
 		return Plan{}, err
 	}
 	if a.metadata != nil {
@@ -113,23 +120,26 @@ func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, err
 
 // The top-level statement determines execution. Combine permissions across all operations and read sources.
 type authorization struct {
-	databases []string
-	metadata  *metadataQuery
-	plan      Plan
-	need      config.Permissions
+	profile    config.Profile
+	writeOnly  *ast.AliasedTableExpr
+	ctes       []string
+	quotedDual bool
+	metadata   *metadataQuery
+	plan       Plan
+	need       config.Permissions
 }
 
-func (a *authorization) permissions(allow config.Permissions) error {
+func checkPermissions(need, allow config.Permissions) error {
 	switch {
-	case a.need.DDL && !allow.DDL:
+	case need.DDL && !allow.DDL:
 		return missing("DDL")
-	case a.need.Insert && !allow.Insert:
+	case need.Insert && !allow.Insert:
 		return missing("INSERT")
-	case a.need.Update && !allow.Update:
+	case need.Update && !allow.Update:
 		return missing("UPDATE")
-	case a.need.Delete && !allow.Delete:
+	case need.Delete && !allow.Delete:
 		return missing("DELETE")
-	case a.need.Select && !allow.Select:
+	case need.Select && !allow.Select:
 		return missing("SELECT")
 	}
 	return nil
@@ -173,13 +183,18 @@ func (a *authorization) statement(stmt ast.Statement) error {
 }
 
 func (a *authorization) schema(db string) error {
-	if db != "" && !slices.Contains(a.databases, db) {
+	if db != "" && !slices.Contains(a.profile.Databases, db) {
 		return denied
 	}
 	return nil
 }
 
 func (a *authorization) visit(node ast.SQLNode) (bool, error) {
+	if len(a.profile.TablePermissions) > 0 {
+		if done, err := a.tableNode(node); done || err != nil {
+			return false, err
+		}
+	}
 	switch n := node.(type) {
 	case *ast.ShowBasic:
 		switch n.Command {

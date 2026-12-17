@@ -4,13 +4,87 @@
 
 [Project overview](../README.md) · [Quick start](../README.md#quick-start)
 
-Choose [YAML](#yaml) or [environment variables](#multiple-connections-and-databases), then review [tool calls](#tool-calls-and-reload). See also [permissions](#sql-permissions), [proxy and SSH](#proxy-and-ssh), [HTTP](#streamable-http), [SQL](#sql-and-results), [troubleshooting](#troubleshooting) or the [variable reference](#environment-variables).
+## Choose a configuration
 
-> **Remote connections**  MySQL TLS defaults to off on every route. Use `tls: true` in YAML or set `MCP_MYSQL_PROD_TLS_ENABLED=true` with the appropriate profile alias. Verification failures never downgrade.
+| What you need | Start here | Apply changes |
+| --- | --- | --- |
+| Put connection settings in your MCP client | [Environment variables only](#environment-variables-only) | Restart the server |
+| Manage profiles in one private file | [Connect the client to YAML](#yaml) | Restart when the file path changes |
+| Give all tables the same permissions | [Whole-database permissions](#whole-database-permissions) | Reload YAML |
+| Make a few tables writable or block specific tables | [Table permissions in one database](#table-permissions-in-one-database) | Reload YAML |
+| Group tables across databases on one MySQL instance | [Table permissions across databases](#table-permissions-across-databases) | Reload YAML |
+| Allow only a short list of tables | [Deny by default](#deny-by-default) | Reload YAML |
+
+[Reload and errors](#tool-calls-and-reload) · [Multiple profiles](#multiple-connections-and-databases) · [SQL permissions](#sql-permissions) · [Schema inspection](#schema-inspection) · [SQL and results](#sql-and-results) · [Proxy and SSH](#proxy-and-ssh) · [HTTP](#streamable-http) · [Troubleshooting](#troubleshooting) · [Field reference](#environment-variables)
+
+### Before you start
+
+- For `npx`, use Node.js 20+ with npm optional dependencies enabled. Run `npx -y @acexy/mysql-mcp --version` to check the package launcher. Use a MySQL 8.x account with the minimum grants needed.
+- A **profile** is a named connection. In `databases.dev`, `dev` is the alias you pass to `sql_execute`. The `database` field names the MySQL databases that connection can access.
+- Configure 1–32 aliases matching `^[a-z][a-z0-9_]{0,47}$`. Avoid the reserved name `http` and conflicting aliases such as `dev` and `dev_ssh`. Each profile has its own account, route, limits and permissions.
+- Defaults are stdio, port 3306, SELECT only and the first listed database. MySQL TLS defaults to off on every route. Enable verified TLS for remote hosts with `tls: true` or the profile’s `TLS_ENABLED` flag.
+- Replace example values privately. Keep credentials out of chat, command arguments, profile descriptions and version control.
+
+## Environment variables only
+
+Use this mode for a client that manages connection settings or injects credentials. **Omit `MCP_MYSQL_CONFIG_YAML` entirely.** All databases and tables in one profile share its operation flags. Restart after changes. For live reload or table rules, [switch to YAML](#yaml).
+
+### One read-only connection
+
+In a JSON client, merge the `mysql` entry into `mcpServers`. Preserve existing servers.
+
+```json
+{
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": ["-y", "@acexy/mysql-mcp"],
+      "env": {
+        "MCP_MYSQL_PROFILES": "dev",
+        "MCP_MYSQL_DEV_HOST": "127.0.0.1",
+        "MCP_MYSQL_DEV_DATABASE": "shop_dev",
+        "MCP_MYSQL_DEV_USER": "shop_reader",
+        "MCP_MYSQL_DEV_PASSWORD": "YOUR_DEV_PASSWORD"
+      }
+    }
+  }
+}
+```
+
+For Codex, use the equivalent TOML entry instead.
+
+```toml
+[mcp_servers.mysql]
+command = "npx"
+args = ["-y", "@acexy/mysql-mcp"]
+
+[mcp_servers.mysql.env]
+MCP_MYSQL_PROFILES = "dev"
+MCP_MYSQL_DEV_HOST = "127.0.0.1"
+MCP_MYSQL_DEV_DATABASE = "shop_dev"
+MCP_MYSQL_DEV_USER = "shop_reader"
+MCP_MYSQL_DEV_PASSWORD = "YOUR_DEV_PASSWORD"
+```
+
+The alias `dev` becomes `DEV` in variable names. Keep values as strings, including ports and lowercase `"true"` or `"false"`. To allow multiple databases, set `MCP_MYSQL_DEV_DATABASE` to `"shop_dev,catalog_dev"`. Set `MCP_MYSQL_DEV_DEFAULT_DATABASE` to `"catalog_dev"` if unqualified table names should resolve there.
+
+### Change permissions for the whole profile
+
+To allow reads and updates, add the following setting to the same `env` object. SELECT stays enabled. INSERT, DELETE and DDL stay disabled.
+
+```json
+{
+  "MCP_MYSQL_DEV_ALLOW_UPDATE": "true"
+}
+```
+
+For insert-only access, set `MCP_MYSQL_DEV_ALLOW_SELECT` to `"false"` and `MCP_MYSQL_DEV_ALLOW_INSERT` to `"true"`. Disabling all five operations hides the profile. Keep at least one visible profile enabled. See [multiple profiles and cross-database joins](#multiple-connections-and-databases) and the [full variable reference](#environment-variables).
 
 ## YAML
 
-Use Node.js 20+ with npm optional dependencies enabled. Run `npx -y @acexy/mysql-mcp --version` to verify the launcher. In the Codex example below, set only one MySQL MCP variable. It overrides all other MCP configuration variables. Use an absolute path to one YAML document up to 1 MiB. Invalid files stop startup. Restrict file access and keep credentials out of version control.
+Register the server once and point it at **one private YAML file**. Use an absolute path to a regular file containing one document, up to 1 MiB. Restrict file access. Passwords are literal values in the file. YAML does not expand environment variables.
+
+**Codex TOML**
 
 ```toml
 [mcp_servers.mysql]
@@ -21,37 +95,183 @@ args = ["-y", "@acexy/mysql-mcp"]
 MCP_MYSQL_CONFIG_YAML = "/absolute/path/mysql.yaml"
 ```
 
+**JSON clients**
+
+```json
+{
+  "mcpServers": {
+    "mysql": {
+      "command": "npx",
+      "args": ["-y", "@acexy/mysql-mcp"],
+      "env": {
+        "MCP_MYSQL_CONFIG_YAML": "/absolute/path/mysql.yaml"
+      }
+    }
+  }
+}
+```
+
+Setting `MCP_MYSQL_CONFIG_YAML` makes the file the sole configuration source, including credentials, routes and transport. The server never searches for a file. An empty path, unreadable file, duplicate key or unknown field stops startup. To change the path, restart the server.
+
+The next four examples each contain a complete YAML file. Pick one as a starting point. To combine profiles, put their distinct aliases under a single `databases` key.
+
+## Whole-database permissions
+
+Use one profile per set of connection settings and default permissions. This file allows the development account to read and update every table in `shop_dev`. The production profile can only read the two listed databases.
+
 ```yaml
 databases:
   dev:
     host: 127.0.0.1
     database: shop_dev
-    user: shop_reader
+    user: shop_app
     password: "YOUR_DEV_PASSWORD"
+    permissions: [select, update]
   prod:
     host: db.example.com
     database: [orders, users]
+    defaultDatabase: orders
     user: report_reader
     password: "YOUR_PROD_PASSWORD"
     tls: true
+    permissions: [select]
 ```
 
-Only `host`, `database`, `user` and `password` are required. Defaults are port 3306, SELECT only, MySQL TLS off and the first database as default. Optional fields include `description`, `port` and `defaultDatabase`. The `permissions` list replaces defaults. Choose from `select`, `insert`, `update`, `delete` and `ddl`. An empty list hides that profile. Keep at least one enabled.
+| Field | How to use it |
+| --- | --- |
+| `host`, `database`, `user`, `password` | Required per profile. Use a single database name or a list of exact names. |
+| `defaultDatabase` | Optional. Must be in `database`. In `prod`, `FROM purchases` means `FROM orders.purchases`. |
+| `permissions` | Replaces the default `[select]`. For example, `[update]` permits updates alone. |
+| `description`, `port`, `tls`, `limits`, `proxy`, `ssh` | Optional. See the [field reference](#environment-variables) for nesting and defaults. |
 
-Use 1–32 aliases matching `^[a-z][a-z0-9_]{0,47}$`. Avoid `http` and names that collide with route fields, such as `dev` together with `dev_ssh`. Use absolute paths for certificates, keys and known hosts. Supply literal passwords privately. YAML does not expand environment variables. Treat profile descriptions as client-visible text.
+All databases in a profile inherit the same defaults. Use separate profiles for different database-wide defaults. A single SQL statement can use only one profile. For exceptions within a profile, use table groups on a compatible server.
 
-See the [environment and YAML reference](#environment-variables) for all fields. The server checks `MCP_MYSQL_CONFIG_YAML` first. Only an absent variable selects direct environment configuration. There is no file discovery. An empty path, unreadable file, duplicate key or unknown field fails startup without fallback.
+## Table permissions in one database
 
-For HTTP, add this block alongside the top-level `databases` mapping.
+Use `tablePermissions` in YAML to make exceptions to the profile default. A single database accepts a plain list of names under `tables`.
+
+> **Compatibility** · If the server reports `tablePermissions` as an unknown field, check which executable the client runs. Use a server that supports table rules. Removing a deny rule can expose data.
 
 ```yaml
-transport: http
-http:
-  token: "YOUR_RANDOM_TOKEN"
-  profiles: [dev]
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_app
+    password: "YOUR_DEV_PASSWORD"
+    permissions: [select]
+    tablePermissions:
+      - permissions: [select, update]
+        tables: [orders, order_items]
+      - permissions: [insert]
+        tables: [audit_log]
+      - permissions: []
+        tables: [user_tokens]
 ```
 
-All token holders can trigger reload. Restart the MCP server after changing transport or HTTP settings. New aliases outside `http.profiles` remain hidden. Removing an alias still listed there fails validation.
+**A matching group replaces the entire default permission list.** Include `select` explicitly if the table should remain readable.
+
+| Table | Effective permissions | Why |
+| --- | --- | --- |
+| `orders`, `order_items` | SELECT, UPDATE | Both belong to the first group. |
+| `audit_log` | INSERT only | The group replaces SELECT. The client can append rows but cannot query them. |
+| `user_tokens` | None | An empty group permission list denies direct operations. |
+| `products` and future unlisted tables | SELECT only | They inherit the profile default. |
+
+For example, `INSERT INTO audit_log (order_id) SELECT id FROM orders` uses INSERT on the destination and SELECT on the source. Reading from `user_tokens` in a subquery would block the whole statement. MySQL also checks the account's own privileges.
+
+## Table permissions across databases
+
+Use a mapping under `tables` when `database` contains more than one name. One permission group can cover tables in several databases. Always specify their database, even when it is the default.
+
+```yaml
+databases:
+  ops:
+    host: db.example.com
+    database: [shop, account]
+    defaultDatabase: shop
+    user: ops_app
+    password: "YOUR_OPS_PASSWORD"
+    tls: true
+    permissions: [select]
+    tablePermissions:
+      - permissions: [select, update]
+        tables:
+          shop: [orders, order_items]
+          account: [delivery_addresses]
+      - permissions: [insert]
+        tables:
+          shop: [audit_log]
+      - permissions: []
+        tables:
+          account: [user_tokens, audit_log]
+```
+
+With profile `ops` and `params: ["42"]`, this join reads `shop.orders` and `account.users`. The first table explicitly allows SELECT. The second inherits it.
+
+```sql
+SELECT o.id, u.display_name
+FROM orders AS o
+JOIN account.users AS u ON u.id = o.user_id
+WHERE o.id = ?
+```
+
+- `shop.audit_log` accepts inserts. `account.audit_log` denies all direct operations. The same table name can have different permissions in different databases.
+- Changing `defaultDatabase` changes how SQL resolves unqualified names. It leaves the database mappings in the permission groups intact.
+- In joined updates, qualify each assignment, for example `SET o.status = ?`. MCP can reject a statement with `SQL_UNSUPPORTED` if it cannot establish which table would change.
+
+## Deny by default
+
+Use `permissions: []` on the profile to keep new tables inaccessible until you add them to a group. The profile remains visible while any group grants an operation.
+
+```yaml
+databases:
+  dev:
+    host: 127.0.0.1
+    database: shop_dev
+    user: shop_app
+    password: "YOUR_DEV_PASSWORD"
+    permissions: []
+    tablePermissions:
+      - permissions: [select]
+        tables: [products, categories]
+      - permissions: [select, insert, update]
+        tables: [orders, order_items]
+```
+
+Here `products` is read-only, `orders` allows reads, inserts and updates, and unlisted tables deny all direct operations. [Schema discovery](#schema-inspection) can still reveal names, columns and status.
+
+### Rules for every table group
+
+| Setting | Behavior |
+| --- | --- |
+| Profile `permissions` omitted | Defaults to `[select]`. |
+| `tablePermissions` omitted or `[]` | Every table uses the profile default. |
+| Group `permissions` | Required. Use a list of `select`, `insert`, `update`, `delete` or `ddl`. An empty list denies all operations on those tables. |
+| Group `tables` | Required and nonempty. Use a list for one database or a database-to-list mapping for one or more databases. |
+| Same database and table in two groups | Configuration error. Group order has no effect. Combine the permissions in one group. |
+| No operation enabled anywhere in a profile | The profile is hidden. At least one visible profile must remain enabled. |
+
+Use exact table names of 1–64 characters without a database prefix, wildcard or surrounding whitespace. Each database key must appear in `database`. Unknown operations, duplicate entries and empty table lists fail validation.
+
+**Check spelling carefully.** Loading the file does not check whether a table exists. A misspelled exception leaves the real table on its default permissions. Removing an exception also restores the default.
+
+### Table name case sensitivity
+
+MCP reads MySQL’s [`lower_case_table_names`](https://dev.mysql.com/doc/refman/8.4/en/identifier-case-sensitivity.html) automatically. No YAML setting is needed. Database names in SQL must always match the configuration exactly.
+
+| MySQL value | Table name matching | Example |
+| --- | --- | --- |
+| `0` | Case-sensitive | Assign separate rules to `Orders` and `orders`. If only `Orders` has a rule, `orders` inherits the defaults. |
+| `1` | Stored in lowercase and compared without regard to case | Configure `Orders` once. Both `orders` and `ORDERS` use that rule. |
+| `2` | Case-insensitive lookup. Storage depends on the engine. | Permissions match as in mode `1`. Do not declare both `Orders` and `orders` in the same database. |
+
+In modes `1` and `2`, profiles with table rules support only ASCII database and table names. Tables with the same name in different databases can still have separate grants.
+
+- If names could conflict, reload checks the mode on reachable servers before switching configurations. A confirmed conflict returns `RELOAD_FAILED` with `TABLE_NAME_CONFLICT` and the declaration locations in `issues`. The previous revision stays active.
+- Startup requires no connection. If reload cannot connect or read the mode, check the profile error and `connectionVerified`. Each physical connection also checks the mode before its first SQL request and rejects execution if it cannot match names safely.
+
+If a profile grants `select` anywhere, `SELECT 1` and `SELECT DATABASE()` work even with default permissions of `[]`. Each physical table referenced in a subquery or common table expression (CTE) still requires authorization.
 
 ## Tool calls and reload
 
@@ -61,32 +281,101 @@ All token holders can trigger reload. Restart the MCP server after changing tran
 | `sql_execute` | Required `profile` and `sql`, plus `revision` for writes and DDL. Optional `params`. | Check the target and permissions, then execute one statement. Use the exact `profiles[].name` and top-level `revision` from the latest successful list or reload. |
 | `reload_database` | `{}`, YAML only | On request, reload YAML to add, remove or update profiles and rebuild connections as needed. The caller cannot supply a path, credentials or permissions. |
 
-For example, rename `dev` to `staging` in the YAML above and keep `prod`. The first successful reload can return the following result.
+### Verify the active permissions
+
+1. Call `list_database_profiles`. Check `profiles[].name`, `databases`, `defaultDatabase`, `permissions` and `available`. A ping checks connectivity only.
+2. When present, `tablePermissions` contains the exceptions. The response groups tables with identical permissions by database, even for single-database profiles. Operation names are uppercase. An empty group permission list means no direct access.
+3. For a safe check, submit one query such as `SELECT id FROM orders LIMIT 1` against an authorized table. To check a denial without returning rows, try `SELECT 1 FROM user_tokens LIMIT 0` in the [single-database example](#table-permissions-in-one-database). Expect `PERMISSION_DENIED`. Stop on denial.
+
+### Apply changes
+
+Edit the same file and ask the assistant to call `reload_database` with `{}`. Reload runs on request. Changing the file alone does not apply it.
+
+| Result | What to do |
+| --- | --- |
+| Success | Replace the cached `profiles` and `revision` with the returned values. Check `added`, `updated`, `removed` and `unchanged`. |
+| Success with `connectionVerified: false` | The new settings are active, even if all connections failed. Check each profile’s `available`, `status` and `error`. A failed connection never falls back to old credentials. |
+| Validation failed | The previous settings, permissions and revision remain active. A requested revocation has **not** taken effect. Correct the file before requesting another reload. |
+| `RESTART_REQUIRED` | Restart after changes to transport or HTTP settings. |
+| Timeout or lost response | Call `list_database_profiles` to confirm the active revision before continuing. |
+
+A process starts with a random positive `revision`. Every successful reload advances it, even when nothing changed. Waiting calls on the old revision stop. The server checks the revision again before execution and each read retry. Statements past that check may finish under the old permissions. Old pools close in the background.
+
+<details>
+<summary>Example reload response after applying the single-database rules to dev</summary>
+
+Use the actual revision from your response. The number below is illustrative.
 
 ```json
 {
-  "revision": 2,
+  "revision": 42,
   "reloadSupported": true,
   "profiles": [
-    {"name": "prod", "available": false, "error": {"layer": "SSH", "code": "SSH_AUTH_FAILED", "message": "SSH authentication failed.", "hint": "Check the SSH username, authorized keys and authentication methods."}, "description": "prod", "databases": ["orders", "users"], "defaultDatabase": "orders", "permissions": ["SELECT"]},
-    {"name": "staging", "available": true, "description": "staging", "databases": ["shop_dev"], "defaultDatabase": "shop_dev", "permissions": ["SELECT"]}
+    {
+      "name": "dev",
+      "description": "dev",
+      "available": true,
+      "databases": ["shop_dev"],
+      "defaultDatabase": "shop_dev",
+      "permissions": ["SELECT"],
+      "tablePermissions": [
+        {"permissions": ["INSERT"], "tables": {"shop_dev": ["audit_log"]}},
+        {"permissions": ["SELECT", "UPDATE"], "tables": {"shop_dev": ["order_items", "orders"]}},
+        {"permissions": [], "tables": {"shop_dev": ["user_tokens"]}}
+      ]
+    }
   ],
-  "added": ["staging"],
-  "updated": [],
-  "removed": ["dev"],
-  "unchanged": ["prod"],
-  "connectionVerified": false,
+  "added": [],
+  "updated": ["dev"],
+  "removed": [],
+  "unchanged": [],
+  "connectionVerified": true,
   "nextAction": "Use the returned profiles and revision directly for sql_execute. If the target is missing or unavailable, report it without switching profiles."
 }
 ```
 
-Replace the cached list with `profiles` directly. Each process starts at a random positive revision. The example numbers are illustrative. Every successful reload increments it, even with no changes. Reads may omit `revision` at admission. Writes and DDL require the current revision. New requests use the new configuration immediately after the switch. Reload interrupts calls waiting for a connection. Each statement and any read retry must pass a final revision check before execution. A reload rejects stale calls with `CONFIGURATION_CHANGED`. Statements past this check may finish under their original permissions. Invalid configuration or authorization settings leave the previous configuration active. Reload returns without waiting for old pools to drain. If the response times out or is lost, call `list_database_profiles` to confirm the active revision before continuing.
+</details>
 
-Tool registration does not require database connectivity. Reuse the latest list and revision across statements and known profiles. Syntax errors and permission denials do not require another list call.
+### Fix a rejected reload
 
-Each pool caches successful and failed health checks for 30 seconds. Concurrent list calls share a pending probe. Expiry does not trigger a list call. Listing probes uncached visible profiles in parallel using each profile’s `connectTimeout` when no connection is idle, or three seconds when an idle connection exists. Ordinary lists give all probes a shared three-second deadline. Unfinished probes return `PROBE_TIMEOUT` with unknown status and do not cache the timeout. Reload keeps the individual probe deadlines. Successful SQL refreshes health. Connection failures invalidate it. A reload always probes visible pools again. A profile with no usable pool or a failed ping returns `available: false` and a sanitized `error`. Other profiles stay usable. Reload sets `connectionVerified` to true only if all visible profiles pass. When `status` is `unknown`, `available: false` means the check was inconclusive. Check again later. A ping checks connectivity at that moment, without testing SQL permissions.
+On servers with structured configuration diagnostics, read `issues` from the tool error. For example, if you also add `orders` as the first entry in the second group of the [single-database file](#table-permissions-in-one-database), the error includes the following fields.
 
-A valid reload takes effect even if all profiles are unavailable. No failed profile falls back to previous credentials. After an outage, allow up to 30 seconds for a cached failure to expire before checking status again. For a pool setup error, correct the files or credentials and reload YAML or restart the server.
+```json
+{
+  "layer": "CONFIG",
+  "code": "RELOAD_FAILED",
+  "message": "Previous configuration remains active.",
+  "hint": "Report configuration issues and their locations. Correct the file before another user-requested reload.",
+  "issues": [
+    {
+      "code": "DUPLICATE_TABLE_PERMISSION",
+      "path": "databases.dev.tablePermissions[1].tables[0]",
+      "line": 12,
+      "column": 18,
+      "relatedLine": 10,
+      "message": "Table already assigned to a permission group.",
+      "hint": "Declare the table only once in this database."
+    }
+  ]
+}
+```
+
+The path uses zero-based list indices. Line and column numbers start at one. Check both `line` and `relatedLine`. Here the second group repeats a table from the first. Keep the table in one group with its complete permissions. The response can include up to 20 problems. `truncated: true` indicates more. File and syntax errors may have less location detail. HTTP clients may receive limited detail for hidden profiles.
+
+| Issue | Correction |
+| --- | --- |
+| `TABLE_DATABASE_REQUIRED` | [Group tables by database](#table-permissions-across-databases) when the profile contains multiple databases. |
+| `TABLE_DATABASE_NOT_ALLOWED` | Check the spelling against the profile's `database` list. |
+| `UNKNOWN_PERMISSION` / `DUPLICATE_PERMISSION` | Use only supported operations and list each at most once. |
+| `EMPTY_TABLE_LIST` / `INVALID_TABLE_NAME` | Supply at least one exact table name. Use `permissions: []` to deny access. |
+| `UNKNOWN_FIELD` / `DUPLICATE_FIELD` | Check spelling, indentation and field placement. Keep one declaration per key. |
+
+### Connection status
+
+- Tool registration does not require database connectivity. Reuse the latest list and revision across statements and known profiles. Syntax errors and permission denials do not require another list call.
+- Successful and failed probes are cached per pool for 30 seconds. Concurrent lists share a pending probe. SQL success refreshes status and connection failures invalidate it. A reload forces a new probe.
+- Ordinary lists probe visible profiles in parallel with a shared three-second deadline. Each probe uses `connectTimeout` for a new connection or three seconds for an idle one. Reload uses the individual deadlines.
+- `status: "unknown"` means the check was inconclusive. A shared deadline timeout returns `PROBE_TIMEOUT` without caching the timeout. Check again later. Correct pool setup errors before reloading or restarting.
 
 ## Multiple connections and databases
 
@@ -131,7 +420,7 @@ For direct environment configuration, remove `MCP_MYSQL_CONFIG_YAML` and use the
 | `prod` | `orders` | `orders`, `users`, `payment` |
 | `reports` | `analytics` | `analytics`, `metrics` |
 
-In the production profile, `FROM purchases` resolves to `orders.purchases`. You can join `users.customers` in the same statement. A reference to `shop_dev` is denied even though a separate profile can access it. Use separate profiles on the same host if databases need different permissions.
+In `prod`, `FROM purchases` resolves to `orders.purchases` and you can join `users.customers`. The profile cannot reference `shop_dev`, even if another profile can. Use separate profiles for different database-wide defaults or [YAML table groups](#table-permissions-across-databases) for individual exceptions.
 
 ### Compare schemas across environments
 
@@ -158,21 +447,7 @@ The production profile lists `orders`, `users` and `payment`. If those tables ex
 
 ## SQL permissions
 
-> Version `0.1.4` adds support for `JSON_TABLE`, `RENAME TABLE`, foreign key definitions, partitioned table creation, `CREATE TABLE … LIKE` and `CREATE TABLE … SELECT`.
-
-Merge this entry into the `env` object above and restart. Only `dev` gains UPDATE. INSERT, DELETE and DDL remain off. The production profile stays read-only. All databases within a profile share the same policy.
-
-```json
-{
-  "MCP_MYSQL_DEV_ALLOW_UPDATE": "true"
-}
-```
-
-Use the `MCP_MYSQL_DEV_` prefix for the development profile. Replace `DEV` with `PROD` for production.
-
-In YAML, set `permissions: [select, update]` under `dev`. See the [environment and YAML reference](#environment-variables).
-
-Disable all five to hide a profile. At least one profile must remain enabled. Compound statements require all relevant permissions. A subquery in a write also requires SELECT.
+Check the operation on **each source and target**. The table below lists the combined requirements. For example, `INSERT … SELECT` needs INSERT on the destination and SELECT on the source. A subquery in a write also needs SELECT on its sources.
 
 | SQL | Required flags (omit `ALLOW_` here) |
 | --- | --- |
@@ -191,6 +466,14 @@ Disable all five to hide a profile. At least one profile must remain enabled. Co
 | Set ordinary table options such as `AUTO_INCREMENT`, `ROW_FORMAT`, `COMMENT` or the default character set | DDL |
 | `DROP TABLE`, `TRUNCATE TABLE`, `ALTER TABLE … DROP COLUMN` | DDL + DELETE |
 | `ALTER TABLE` with `MODIFY COLUMN`, `CHANGE COLUMN`, `CONVERT TO CHARACTER SET` or `ENGINE` | DDL + DELETE |
+
+### When table groups are active
+
+- Joins used for updates and multi-table deletes require SELECT on the participating tables, plus UPDATE or DELETE on each write target. A simple single-table update or delete does not require MCP SELECT just for its own assignments or conditions.
+- `CREATE TABLE … LIKE` requires DDL on the new name and SELECT on the source. For `CREATE TABLE … SELECT`, the destination also needs INSERT and, with `REPLACE`, DELETE.
+- Foreign key definitions require SELECT on the referenced table. Each rename pair requires DDL on both names and identical effective permission sets.
+
+### DDL and parser behavior
 
 MCP checks every clause of a combined `ALTER TABLE`. Column redefinition and data conversion can change existing values, so they require DELETE even when a particular change would preserve the data. Use `RENAME COLUMN` for a name-only change.
 
@@ -212,11 +495,15 @@ SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS (v INT PATH '$')) AS j;
 
 MCP rejects unknown session SQL modes. It accounts for `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` when parsing. It sends the original SQL and bound values to MySQL. Statements using `||` under `PIPES_AS_CONCAT` or `NOT` under `HIGH_NOT_PRECEDENCE` are rejected because the parser interprets those operators differently.
 
-**Access scope** — MCP checks direct database references, operation permissions and parameter counts locally. Tables and views in allowed databases are eligible without per-table metadata queries. Definer views may read other databases. MySQL handles triggers, cascading foreign keys and storage engine behavior. Review object definitions and use least-privilege accounts. Each physical connection checks its session and enables autocommit if needed before its first statement. Nontransactional writes can partially succeed. Never automatically retry an uncertain write.
+### Access scope
+
+MCP checks the databases and business objects directly referenced by each statement, its operations and parameter count. It does not look up each table in advance. MySQL controls access through views, triggers, foreign key cascades and storage engines. A definer view can expose data from another database. Review these definitions and keep the underlying account least-privileged.
+
+Each physical connection checks its session and enables autocommit if needed before its first statement. Nontransactional writes can partially succeed. Never automatically retry a write with an uncertain outcome.
 
 ## Proxy and SSH
 
-Keep `MCP_MYSQL_PROD_HOST` pointed at MySQL. Add one or both groups below to the same `env` object. For a jump host reachable only through SOCKS5, add both. Use absolute paths for files.
+Keep `host` or `MCP_MYSQL_PROD_HOST` pointed at MySQL. Add route settings to that profile using YAML or the corresponding `env` variables. For a jump host reachable only through SOCKS5, add both. Use absolute paths for files.
 
 | Groups enabled | Connection path |
 | --- | --- |
@@ -224,6 +511,34 @@ Keep `MCP_MYSQL_PROD_HOST` pointed at MySQL. Add one or both groups below to the
 | `PROXY_*` | MCP → Proxy → MySQL |
 | `SSH_*` | MCP → SSH → MySQL |
 | `PROXY_*` + `SSH_*` | MCP → Proxy → SSH → MySQL |
+
+### YAML example with both hops
+
+The proxy reaches the SSH jump host, which connects to MySQL. The TLS certificate must match the MySQL host. Supply the CA file, verified host keys and an accessible SSH agent. For a single hop, omit the unused group.
+
+```yaml
+databases:
+  prod:
+    host: db.internal.example.com
+    database: orders
+    user: report_reader
+    password: "YOUR_PROD_PASSWORD"
+    tls:
+      enabled: true
+      caFile: /absolute/path/mysql-ca.pem
+    proxy:
+      type: socks5
+      host: 127.0.0.1
+      port: 1080
+    ssh:
+      host: jump.example.com
+      user: tunnel
+      agent: true
+      knownHosts: /absolute/path/known_hosts
+    limits:
+      queryTimeout: 10s
+      maxRows: 200
+```
 
 ### Proxy
 
@@ -257,6 +572,21 @@ With both groups present, the proxy connects to the jump host, which opens a cha
 
 ## Streamable HTTP
 
+### YAML transport settings
+
+For HTTP, add this block alongside the top-level `databases` mapping.
+
+```yaml
+transport: http
+http:
+  token: "YOUR_RANDOM_TOKEN"
+  profiles: [dev]
+```
+
+All token holders can trigger reload. Restart the MCP server after changing transport or HTTP settings. New aliases outside `http.profiles` remain hidden. Removing an alias still listed there fails validation.
+
+### Environment settings
+
 For Streamable HTTP, start the server as a separate process. Keep the database variables from the multi-profile example in its environment. Add the following settings to expose only the development profile.
 
 ```json
@@ -272,6 +602,17 @@ Run `npx -y @acexy/mysql-mcp` with the server configuration and connect the clie
 See [HTTP settings](#http) for binding, path and origin restrictions.
 
 ## Schema inspection
+
+With SELECT available on the profile, use `SHOW TABLES`, `SHOW FULL TABLES` or `SHOW TABLE STATUS` in an authorized database. These commands and the scoped metadata queries below can show **names, status and columns of tables whose data you cannot read**. For example, list the default database's tables with one statement.
+
+```sql
+SELECT TABLE_NAME, TABLE_TYPE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = DATABASE()
+ORDER BY TABLE_NAME
+```
+
+Table groups still control direct data access and statements targeting one table such as `DESC orders`, `SHOW COLUMNS FROM orders`, `SHOW INDEX FROM orders` and `SHOW CREATE TABLE orders`. Each requires SELECT on that table. Table rules also apply to business tables referenced inside filters.
 
 Profiles with `SELECT` permission can inspect the following `information_schema` tables without adding a system database to the configuration. Query one table at a time. For example, pass this statement and `params: ["purchases"]` to `sql_execute`.
 
@@ -339,6 +680,7 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | --- | --- |
 | `REVISION_REQUIRED` | Supply the top-level revision from the latest profile list or reload for writes and DDL. |
 | `PROBE_TIMEOUT` | The shared three-second list deadline expired. Check the profile again later. |
+| `TABLE_NAME_CONFLICT` | Check for names that differ only by case or non-ASCII names on a case-insensitive server. |
 | `SQL_UNSUPPORTED` | Check the reported syntax, session SQL mode or unsupported statement option in `hint`. |
 | `RESULT_ERROR` | Check the result budget and the number of columns. Writes and DDL require at least 96 bytes before execution. |
 | `POOL_BUSY` / `HEALTH_CHANGED` | All connections are in use or health changed during the probe. Health is unknown. The probe returns available=false with an error and does not cache a failure. Check again later. |
@@ -353,7 +695,8 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | HTTP 429 | Up to 32 authenticated requests can run concurrently. Respect Retry-After. |
 | `CONFIGURATION_CHANGED` | List profiles again and confirm the target. Never automatically retry a write with an unknown outcome. |
 | `PERMISSION_DENIED` | Stop. Check the MCP profile, database scope and allowed operations. |
-| `RELOAD_BUSY` / `RELOAD_FAILED` | Check for another reload, two batches of draining pools or invalid configuration. Check the cause and active revision. |
+| `RELOAD_BUSY` | A reload is running or two batches of old pools are still draining. Wait before requesting another reload. |
+| `RELOAD_FAILED` | Check the [configuration issues](#fix-a-rejected-reload). Failed validation leaves the previous configuration active. |
 | `RESTART_REQUIRED` | Restart the server after changing transport or HTTP settings. |
 | MySQL 1045 / 3159 | Check authentication and allowed hosts for 1045. Check secure transport requirements for 3159. |
 | A profile is missing | Check the active configuration, permissions and HTTP profile list. Reload YAML or restart after environment changes. |
@@ -416,6 +759,7 @@ Environment flags are independent. A YAML list replaces the defaults. To keep re
 | `ALLOW_UPDATE` | `permissions: [update]` | `false` | Update rows. |
 | `ALLOW_DELETE` | `permissions: [delete]` | `false` | Delete rows. |
 | `ALLOW_DDL` | `permissions: [ddl]` | `false` | Supported table and index changes. |
+| — | `tablePermissions` | — | YAML only. [Groups of tables](#rules-for-every-table-group) with replacement permissions. |
 
 ### Limits
 

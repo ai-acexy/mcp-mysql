@@ -11,9 +11,10 @@ import (
 )
 
 type Config struct {
-	YAMLPath string
-	HTTP     *HTTP `json:"-"`
-	Profiles map[string]Profile
+	foldConflicts map[string]*ValidationError
+	YAMLPath      string
+	HTTP          *HTTP `json:"-"`
+	Profiles      map[string]Profile
 }
 
 type Profile struct {
@@ -21,6 +22,9 @@ type Profile struct {
 	Databases                    []string
 	Description                  string
 	Allow                        Permissions
+	TablePermissions             TablePermissions
+	available                    *Permissions
+	FoldTableNames               bool
 	ConnectTimeout, QueryTimeout time.Duration
 	MaxRows, MaxOpen, MaxBytes   int
 	Address                      string
@@ -32,6 +36,26 @@ type Profile struct {
 	TLSEnabled                   bool
 	Proxy                        *Proxy
 	SSH                          *SSH
+}
+
+type TablePermissions map[string]map[string]Permissions
+
+// 仅用于连接可见性和早期拒绝。最终授权必须分别核对每个对象。
+func (p Profile) Operations() Permissions {
+	if p.available != nil {
+		return *p.available
+	}
+	ops := p.Allow
+	for _, tables := range p.TablePermissions {
+		for _, t := range tables {
+			ops.Select = ops.Select || t.Select
+			ops.Insert = ops.Insert || t.Insert
+			ops.Update = ops.Update || t.Update
+			ops.Delete = ops.Delete || t.Delete
+			ops.DDL = ops.DDL || t.DDL
+		}
+	}
+	return ops
 }
 
 type Proxy struct {
@@ -124,4 +148,53 @@ func (s SSH) Passphrase() string {
 		return s.passphrase
 	}
 	return os.Getenv(s.KeyPassphraseEnv)
+}
+
+// 仅在不区分大小写的物理会话创建索引。库名仍按声明精确匹配。
+// 无法证明与服务器的非 ASCII 折叠一致时，不回退到默认权限。
+func (p *Profile) FoldTables() bool {
+	seen := map[string]bool{}
+	for _, db := range p.Databases {
+		key := strings.ToLower(db)
+		if !asciiName(db) || seen[key] {
+			return false
+		}
+		seen[key] = true
+	}
+	folded := TablePermissions{}
+	for db, tables := range p.TablePermissions {
+		folded[db] = map[string]Permissions{}
+		for name, ops := range tables {
+			key := strings.ToLower(name)
+			if _, duplicate := folded[db][key]; duplicate || !asciiName(name) {
+				return false
+			}
+			folded[db][key] = ops
+		}
+	}
+	p.TablePermissions = folded
+	p.FoldTableNames = true
+	return true
+}
+
+func asciiName(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 128 {
+			return false
+		}
+	}
+	return true
+}
+
+func (p Profile) PermissionsFor(db, name string) Permissions {
+	if p.FoldTableNames {
+		if !asciiName(name) {
+			return Permissions{}
+		}
+		name = strings.ToLower(name)
+	}
+	if ops, ok := p.TablePermissions[db][name]; ok {
+		return ops
+	}
+	return p.Allow
 }

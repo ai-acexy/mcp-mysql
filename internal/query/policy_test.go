@@ -9,17 +9,17 @@ import (
 
 func TestParserInput(t *testing.T) {
 	for _, sql := range []string{"SELECT 1 for /* x */ UpDate", "SELECT 1 LOCK\nIN SHARE MODE", "SELECT @v", "SELECT 1 INTO OUTFILE 'x'", "/* only */;"} {
-		if _, _, err := parserInput(sql, ""); err == nil {
+		if _, _, err := new(authorization).parserInput(sql, ""); err == nil {
 			t.Errorf("accepted %q", sql)
 		}
 	}
 	for _, sql := range []string{"SELECT 'for update', 'load_file('", "SELECT (1) /* ok */;", "SELECT 1 AS `references`"} {
-		if got, markers, err := parserInput(sql, ""); err != nil || got != strings.TrimSuffix(sql, ";") || markers != 0 {
+		if got, markers, err := new(authorization).parserInput(sql, ""); err != nil || got != strings.TrimSuffix(sql, ";") || markers != 0 {
 			t.Errorf("%q: got %q, %d placeholders, %v", sql, got, markers, err)
 		}
 	}
 	const sql = `SELECT "a?", 'a\b', ?; /* ? */`
-	got, markers, err := parserInput(sql, "ANSI_QUOTES,NO_BACKSLASH_ESCAPES")
+	got, markers, err := new(authorization).parserInput(sql, "ANSI_QUOTES,NO_BACKSLASH_ESCAPES")
 	if err != nil || got != "SELECT `a?`, 'a\\\\b', ?" || markers != 1 {
 		t.Errorf("normalized %q, %d placeholders, %v", got, markers, err)
 	}

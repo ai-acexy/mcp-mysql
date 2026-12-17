@@ -76,15 +76,39 @@ func (rt *databaseRuntime) close() {
 	}
 }
 
+type tableGroup struct {
+	Permissions []string            `json:"permissions"`
+	Tables      map[string][]string `json:"tables"`
+}
+
+func groupedTables(rules config.TablePermissions) []tableGroup {
+	var groups []tableGroup
+	index := map[config.Permissions]int{}
+	for _, db := range slices.Sorted(maps.Keys(rules)) {
+		for _, name := range slices.Sorted(maps.Keys(rules[db])) {
+			ops := rules[db][name]
+			i, ok := index[ops]
+			if !ok {
+				i = len(groups)
+				index[ops] = i
+				groups = append(groups, tableGroup{ops.Names(), map[string][]string{}})
+			}
+			groups[i].Tables[db] = append(groups[i].Tables[db], name)
+		}
+	}
+	return groups
+}
+
 type profileInfo struct {
-	Status          string      `json:"status,omitempty"`
-	Available       bool        `json:"available"`
-	Failure         *diagnostic `json:"error,omitempty"`
-	Name            string      `json:"name"`
-	Description     string      `json:"description,omitempty"`
-	Databases       []string    `json:"databases"`
-	DefaultDatabase string      `json:"defaultDatabase"`
-	Permissions     []string    `json:"permissions"`
+	TablePermissions []tableGroup `json:"tablePermissions,omitempty"`
+	Status           string       `json:"status,omitempty"`
+	Available        bool         `json:"available"`
+	Failure          *diagnostic  `json:"error,omitempty"`
+	Name             string       `json:"name"`
+	Description      string       `json:"description,omitempty"`
+	Databases        []string     `json:"databases"`
+	DefaultDatabase  string       `json:"defaultDatabase"`
+	Permissions      []string     `json:"permissions"`
 }
 
 type profileList struct {
@@ -97,7 +121,8 @@ func (rt *databaseRuntime) list(ctx context.Context) profileList {
 	rt.mu.RLock()
 	snapshot := databaseRuntime{spec: rt.spec, dbs: rt.dbs, poolErrors: rt.poolErrors, revision: rt.revision}
 	rt.mu.RUnlock()
-	return snapshot.probeProfiles(ctx, false)
+	out, _ := snapshot.probeProfiles(ctx, false)
+	return out
 }
 
 var errProbeTimeout = errors.New("profile probe timeout")
@@ -105,7 +130,7 @@ var errListTimeout = errors.New("profile list timeout")
 var probePending = problem("POOL", "PROBE_TIMEOUT", "The list deadline expired. Health is unknown.", "Check again later or verify the profile directly.")
 
 // Probe only profiles visible under HTTP scope and permissions. Time pools independently and return them in alias order.
-func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profileList {
+func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) (profileList, *config.ValidationError) {
 	spec := rt.spec
 	if !force {
 		var cancel context.CancelFunc
@@ -115,10 +140,11 @@ func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profil
 
 	out := profileList{Revision: rt.revision, ReloadSupported: spec.YAMLPath != "", Profiles: make([]profileInfo, len(spec.Profiles))}
 	var probes sync.WaitGroup
+	conflicts := make([]*config.ValidationError, len(out.Profiles))
 	for i, name := range slices.Sorted(maps.Keys(spec.Profiles)) {
 		p := spec.Profiles[name]
 		info := &out.Profiles[i]
-		*info = profileInfo{Name: name, Description: p.Description, Databases: p.Databases, DefaultDatabase: p.Database, Permissions: p.Allow.Names()}
+		*info = profileInfo{Name: name, Description: p.Description, Databases: p.Databases, DefaultDatabase: p.Database, Permissions: p.Allow.Names(), TablePermissions: groupedTables(p.TablePermissions)}
 		db := rt.dbs[name]
 		if db == nil {
 			info.Failure = rt.unavailable(name)
@@ -132,6 +158,18 @@ func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profil
 			probeCtx, cancel := context.WithTimeoutCause(ctx, timeout, errProbeTimeout)
 			defer cancel()
 			info.Failure = db.probe(probeCtx, force)
+			// 只在重载可能冲突的配置时读取模式。连接故障仍按不可用处理，不能恢复旧凭据。
+			if pending := spec.FoldConflicts(name); force && info.Failure == nil && pending != nil {
+				var lower int
+				if err := db.QueryRowContext(probeCtx, "SELECT @@lower_case_table_names").Scan(&lower); err != nil {
+					info.Failure = databaseError("check table name mode", err)
+					info.Failure.Message = "Could not check lower_case_table_names during reload. " + info.Failure.Message
+				} else if lower == 1 || lower == 2 {
+					conflicts[i] = pending
+				} else if lower != 0 {
+					info.Failure = problem("MYSQL", "MYSQL_SESSION_INVALID", "Unsupported MySQL name comparison mode.", "Check lower_case_table_names.")
+				}
+			}
 			if info.Failure != nil && context.Cause(probeCtx) == errListTimeout {
 				info.Failure = probePending
 			}
@@ -142,7 +180,16 @@ func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) profil
 		})
 	}
 	probes.Wait()
-	return out
+	var invalid config.ValidationError
+	for _, conflict := range conflicts {
+		if conflict != nil {
+			invalid.Merge(conflict)
+		}
+	}
+	if len(invalid.Issues) != 0 {
+		return profileList{}, &invalid
+	}
+	return out, nil
 }
 
 type reloadResult struct {
@@ -153,6 +200,25 @@ type reloadResult struct {
 	Unchanged          []string `json:"unchanged"`
 	ConnectionVerified bool     `json:"connectionVerified"`
 	NextAction         string   `json:"nextAction"`
+}
+
+func (rt *databaseRuntime) reloadFailure(err error) *diagnostic {
+	d := problem("CONFIG", "RELOAD_FAILED", "Previous configuration remains active.", "Report configuration issues and their locations. Correct the file before another user-requested reload.")
+	var validation *config.ValidationError
+	if errors.As(err, &validation) {
+		d.Truncated = validation.Truncated
+		for _, issue := range validation.Issues {
+			// 仅信任已生效的可见范围，不从候选文件泄漏隐藏连接。
+			if rt.spec.HTTP != nil {
+				_, visible := rt.spec.Profiles[issue.Profile]
+				if issue.Profile != "" && !visible || issue.Line == 0 {
+					issue = config.Issue{Code: issue.Code, Path: "$", Message: "Configuration error outside the visible scope.", Hint: "Ask the operator to validate the file."}
+				}
+			}
+			d.Issues = append(d.Issues, issue)
+		}
+	}
+	return d
 }
 
 func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
@@ -172,7 +238,7 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 	}
 	spec, err := config.LoadYAML(rt.spec.YAMLPath)
 	if err != nil {
-		return reloadResult{}, problem("CONFIG", "RELOAD_FAILED", "Previous configuration remains active.", err.Error())
+		return reloadResult{}, rt.reloadFailure(err)
 	}
 	if !reflect.DeepEqual(spec.HTTP, rt.spec.HTTP) {
 		return reloadResult{}, problem("CONFIG", "RESTART_REQUIRED", "Previous configuration remains active.", "Restart after transport or HTTP changes.")
@@ -208,7 +274,11 @@ func (rt *databaseRuntime) reload(ctx context.Context) (reloadResult, error) {
 		}
 	}
 	// Probe candidates outside the write lock. Never fall back to old permissions or credentials after failure.
-	out.profileList = candidate.probeProfiles(ctx, true)
+	profiles, invalid := candidate.probeProfiles(ctx, true)
+	if invalid != nil {
+		return reloadResult{}, rt.reloadFailure(invalid)
+	}
+	out.profileList = profiles
 	out.ConnectionVerified = true
 	for _, info := range out.Profiles {
 		if !info.Available {
@@ -284,7 +354,7 @@ func newServer(rt *databaseRuntime) *mcp.Server {
 	s.AddReceivingMiddleware(limitToolCalls)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_database_profiles",
-		Description: "Check authorized profiles, databases, permissions and revision on first use, after connection errors or CONFIGURATION_CHANGED, or when asked for status. Reuse the list between queries. Status may be cached for 30 seconds. Ping checks connectivity only. Unknown status is inconclusive. Check error.layer, code and hint.",
+		Description: "Check authorized profiles, databases, permissions and revision on first use, after connection errors or CONFIGURATION_CHANGED, or when asked for status. Table permission groups replace default permissions for listed tables. Empty permissions deny access. Reuse the list between queries. Status may be cached for 30 seconds. Ping checks connectivity only. Unknown status is inconclusive. Check error.layer, code and hint.",
 		// Only operator-configured profiles can be contacted, including during health checks.
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    true,
@@ -319,7 +389,7 @@ func newServer(rt *databaseRuntime) *mcp.Server {
 	if rt.spec.YAMLPath != "" {
 		mcp.AddTool(s, &mcp.Tool{
 			Name:        "reload_database",
-			Description: "Hot-reload database profiles from YAML only on user request, without restarting the agent. This may add, remove or update profiles and rebuild connections. Returns changes, the full authorized list with fresh status, and a new revision. If the response is lost, list profiles to confirm the active revision.",
+			Description: "Hot-reload database profiles from YAML only on user request, without restarting the agent. Report failures with issue locations, corrections and whether the previous configuration remains active. Do not retry automatically. Success applies the new revision even when individual connections are unavailable. Returns changes, the full authorized list with fresh status, and a new revision. If the response is lost, list profiles to confirm the active revision.",
 			// Reload can revoke access and advances the revision even if the file is unchanged.
 			Annotations: &mcp.ToolAnnotations{
 				ReadOnlyHint:    false,
