@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"github.com/ai-acexy/mcp-mysql/internal/gen"
 	"github.com/ai-acexy/mcp-mysql/internal/route"
 	"github.com/go-sql-driver/mysql"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -90,6 +91,9 @@ func main() {
 }
 
 func start() error {
+	if len(os.Args) > 1 && os.Args[1] == "gen" {
+		return gen.Run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr)
+	}
 	showVersion := flag.Bool("version", false, "print version without reading configuration")
 	check := flag.String("check", "", "test one named profile, with an authenticated ping")
 	flag.Parse()

@@ -9,6 +9,7 @@
 | What you need | Start here | Apply changes |
 | --- | --- | --- |
 | Put connection settings in your MCP client | [Environment variables only](#environment-variables-only) | Restart the server |
+| Create a YAML file interactively | [Run `gen`](#gen) | Fill in connection details and register the file |
 | Manage profiles in one private file | [Connect the client to YAML](#yaml) | Restart when the file path changes |
 | Give all tables the same permissions | [Whole-database permissions](#whole-database-permissions) | Reload YAML |
 | Make a few tables writable or block specific tables | [Table permissions in one database](#table-permissions-in-one-database) | Reload YAML |
@@ -79,6 +80,26 @@ To allow reads and updates, add the following setting to the same `env` object. 
 ```
 
 For insert-only access, set `MCP_MYSQL_DEV_ALLOW_SELECT` to `"false"` and `MCP_MYSQL_DEV_ALLOW_INSERT` to `"true"`. Disabling all five operations hides the profile. Keep at least one visible profile enabled. See [multiple profiles and cross-database joins](#multiple-connections-and-databases) and the [full variable reference](#environment-variables).
+
+<a name="gen"></a>
+
+## Generate a YAML file
+
+Run `gen` with `npx` in a private directory. The first command creates `mysql.yaml`. The second uses English prompts and writes to `mysql-dev.yaml`.
+
+```sh
+npx -y @acexy/mysql-mcp gen
+npx -y @acexy/mysql-mcp gen --lang en --output mysql-dev.yaml
+```
+
+The default output is `mysql.yaml` in the working directory. Choose an existing parent directory. The generator refuses to overwrite files or symlinks. It uses Simplified Chinese for Chinese locales, including Traditional Chinese locales, and English otherwise. Pass `--lang zh` or `--lang en` to override detection. Run `gen --help` for usage.
+
+1. Choose the number of profiles. Enter a unique alias and exact database names separated by commas. For multiple databases, select the default by number. Use separate profiles for different database-wide defaults.
+2. Press Enter for SELECT only. The other presets grant SELECT/INSERT/UPDATE, add DELETE, or deny access. Custom permissions allow individual operations. DDL requires confirmation.
+3. Optionally group tables in one database by their final permissions. These **replace** the default. Unlisted and future tables inherit the default. With deny by default, grant at least one operation to a table. Review the names and permissions before saving.
+4. Replace `host`, `user` and `password` for each profile, adjust `port` if needed and enable verified TLS for remote hosts. Keep the file private. Copy the printed `MCP_MYSQL_CONFIG_YAML` value into your [client configuration](#yaml). Start the server without `gen`.
+
+For a single read-only database, enter `dev` and `shop` when prompted for names and accept the other defaults. The generator validates the YAML offline. It never reads an existing service configuration or contacts MySQL. Check table names carefully, especially when denying access to specific tables. A typo leaves the real table on its default permissions.
 
 ## YAML
 

@@ -27,7 +27,7 @@ Use the same workflow to add or remove connections, switch hosts or credentials,
 
 Suppose an assistant may query the production `orders` database but cannot change it or read other databases. Before sending SQL to MySQL, the server checks the databases directly referenced by that statement and the operations it needs. **Profiles are read-only by default.** Grant SELECT, INSERT, UPDATE, DELETE, or DDL per profile. Nested queries are checked, compound operations need all applicable permissions, and the server rejects the entire statement when it cannot verify access.
 
-For example, let the assistant read a catalog, update orders and append audit records. On servers that support [YAML table groups](asserts/configuration.md#table-permissions-in-one-database), each group replaces the default permissions for its tables. Unlisted tables inherit the default. MySQL controls access through views, triggers and cascades. Use a least-privilege account and review the [permission boundaries](asserts/configuration.md#sql-permissions).
+For example, let the assistant read a catalog, update orders and append audit records. On servers that support [YAML table groups](asserts/configuration.md#table-permissions-in-one-database), each group replaces the default permissions for its tables. Unlisted tables inherit the default. MySQL controls access through views, triggers and cascades. Use a least-privilege account and review the [permission boundaries](asserts/configuration.md#access-scope).
 
 ### 3. You can reach a proxy, but not the database or jump host directly
 
@@ -47,9 +47,26 @@ The limit counts profiles, not schemas. A profile can authorize multiple databas
 
 For a setup without a file, use the [environment-only JSON or TOML examples](asserts/configuration.md#environment-variables-only). For live reload or table rules, follow the YAML setup below.
 
-### Create a private YAML file first
+Use Node.js 20+ with npm optional dependencies enabled and a MySQL 8.x account with only the privileges it needs. Keep your YAML file private and out of version control.
 
-Use Node.js 20+ with npm optional dependencies, and a MySQL 8.x account with only the privileges it needs. Save this example to a private local file such as `$HOME/.config/mysql-mcp/databases.yaml` and replace the example values. Do not commit credentials.
+### Generate `mysql.yaml` with `gen`
+
+Run the [interactive generator](asserts/configuration.md#gen) with `npx` in a private directory.
+
+```sh
+npx -y @acexy/mysql-mcp gen
+```
+
+1. Choose how many connections to configure. For each one, enter a profile name and one or more database names separated by commas.
+2. Choose default permissions and any table overrides. For a single read-only database, enter `dev` and `shop_dev` at the name prompts and press Enter for the other defaults.
+3. Review the permissions and confirm. The generator creates `mysql.yaml` in the current directory and prints its absolute path. It never overwrites an existing file.
+4. Open the file and replace `host`, `user` and `password` for each profile. Set `port` if it differs from 3306. The generator works offline and never asks for credentials.
+
+Use `--output mysql-dev.yaml` to change the filename. Prompts follow the system language. Use `--lang en` for English or `--lang zh` for Simplified Chinese.
+
+### Or create the file manually
+
+Save this example as `mysql.yaml` and replace the example values.
 
 ```yaml
 databases:
@@ -62,18 +79,18 @@ databases:
 
 ### Register once with your agent
 
-The commands below are for macOS/Linux. Pick your client and point it at the absolute path to the YAML file above. The commands store only the YAML path, not your database password, in the client configuration.
+The commands below are for macOS/Linux. Replace the example path with the absolute path printed by `gen` or the path to your own file. Leave `gen` out of the server command. Only the YAML path is stored in the client configuration.
 
 **Codex**
 
 ```sh
-codex mcp add mysql --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/databases.yaml" -- npx -y @acexy/mysql-mcp
+codex mcp add mysql --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/mysql.yaml" -- npx -y @acexy/mysql-mcp
 ```
 
 **Claude Code** (`local`: current project and user only)
 
 ```sh
-claude mcp add --scope local --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/databases.yaml" --transport stdio mysql -- npx -y @acexy/mysql-mcp
+claude mcp add --scope local --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/mysql.yaml" --transport stdio mysql -- npx -y @acexy/mysql-mcp
 ```
 
 **Claude Desktop / other JSON clients**: expand the example and merge the `mysql` entry into your existing `mcpServers`.
@@ -91,7 +108,7 @@ claude mcp add --scope local --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mc
         "@acexy/mysql-mcp"
       ],
       "env": {
-        "MCP_MYSQL_CONFIG_YAML": "/absolute/path/databases.yaml"
+        "MCP_MYSQL_CONFIG_YAML": "/absolute/path/mysql.yaml"
       }
     }
   }
@@ -124,6 +141,7 @@ If your assistant cannot open links, paste the [full setup prompt](asserts/agent
 | Configuration | Example |
 | --- | --- |
 | [Environment variables only](asserts/configuration.md#environment-variables-only) | Configure a read-only profile in JSON or TOML. |
+| [Generate YAML](asserts/configuration.md#gen) | Choose databases and permissions interactively with `gen`. |
 | [YAML file](asserts/configuration.md#yaml) | Point the client at a private file and reload changes. |
 | [Whole-database permissions](asserts/configuration.md#whole-database-permissions) | Allow updates in development and reads in production. |
 | [One database](asserts/configuration.md#table-permissions-in-one-database) | Give a group of tables different permissions. |

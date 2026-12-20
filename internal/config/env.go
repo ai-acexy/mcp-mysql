@@ -39,7 +39,11 @@ const prefix = "MCP_MYSQL_"
 
 var alias = regexp.MustCompile("^[a-z][a-z0-9_]{0,47}$")
 
-func validDatabase(s string) bool {
+func ValidProfileAlias(name string) bool {
+	return name != "http" && alias.MatchString(name)
+}
+
+func ValidDatabase(s string) bool {
 	switch strings.ToLower(s) {
 	case "mysql", "information_schema", "performance_schema", "sys":
 		return false
@@ -223,7 +227,7 @@ func parseSettings(values map[string]string, rules map[string]TablePermissions) 
 	}
 	cfg := Config{Profiles: map[string]Profile{}}
 	for _, name := range names {
-		if name == "http" || !alias.MatchString(name) {
+		if !ValidProfileAlias(name) {
 			return Config{}, errors.New("invalid profile alias")
 		}
 		p := r.profile(name)

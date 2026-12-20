@@ -94,7 +94,7 @@ func validateEndpoint(base, value string) error {
 func validateProfile(name string, p Profile) error {
 	base := prefix + strings.ToUpper(name) + "_"
 	for _, db := range p.Databases {
-		if !validDatabase(db) {
+		if !ValidDatabase(db) {
 			return &settingError{base + "DATABASE", "Use non-system database names without wildcards."}
 		}
 	}
