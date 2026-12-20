@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"github.com/ai-acexy/mcp-mysql/internal/config"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type deadlineRecorder struct {
@@ -173,8 +174,8 @@ func TestProfileAccess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	spec := config.Config{Profiles: map[string]config.Profile{
-		"prod": {Database: "a", Databases: []string{"a", "b"}, Allow: config.Permissions{Select: true}},
-		"dev":  {Database: "c", Databases: []string{"c"}, Allow: config.Permissions{Insert: true}},
+		"prod": {Policy: config.Policy{Database: "a", Databases: []string{"a", "b"}, Allow: config.Permissions{Select: true}}},
+		"dev":  {Policy: config.Policy{Database: "c", Databases: []string{"c"}, Allow: config.Permissions{Insert: true}}},
 	}}
 	server := newServer(&databaseRuntime{spec: spec, revision: 1})
 	st, ct := mcp.NewInMemoryTransports()
@@ -245,11 +246,40 @@ func TestTransports(t *testing.T) {
 		if err != nil || len(result.Tools) != 2 || result.Tools[0].Name != "list_database_profiles" || result.Tools[1].Name != "sql_execute" {
 			t.Fatal("tool discovery", err)
 		}
+		if !strings.Contains(result.Tools[1].Description, "untrusted data") {
+			t.Fatal("missing untrusted result guidance")
+		}
+		for _, tc := range []struct {
+			name string
+			args map[string]any
+		}{
+			{"sql_execute", map[string]any{"profile": "dev", "sql": "SELECT ?", "params": "private-marker"}},
+			{"sql_execute", map[string]any{"profile": "dev", "sql": "SELECT ?", "params": []any{map[string]any{"key": "private-marker"}}}},
+			{"sql_execute", map[string]any{"profile": "dev", "sql": "SELECT 1", "revision": "private-marker"}},
+			{"sql_execute", map[string]any{"profile": "private-marker"}},
+			{"list_database_profiles", map[string]any{"private-marker": true}},
+		} {
+			out, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+			if err != nil || !out.IsError || len(out.Content) != 1 {
+				t.Fatal("expected a tool input error", err)
+			}
+			raw, err := json.Marshal(out)
+			if err != nil || strings.Contains(string(raw), "private-marker") {
+				t.Fatal("invalid tool input echoed")
+			}
+			var d diagnostic
+			if json.Unmarshal([]byte(out.Content[0].(*mcp.TextContent).Text), &d) != nil || d.Code != "INVALID_PARAMS" || d.Layer != "REQUEST" || out.StructuredContent == nil {
+				t.Fatal("missing structured input diagnostic")
+			}
+		}
+		if got := callMCP(t, session, "sql_execute", map[string]any{"profile": "missing", "sql": "SELECT 1"}, true); !strings.Contains(got, "PERMISSION_DENIED") {
+			t.Fatal("policy diagnostic replaced")
+		}
 	}
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStdioChild$")
 	cmd.Env = []string{"MCP_TEST_CHILD=1", "MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.invalid", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_DATABASE=orders,users", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
 	check(&mcp.CommandTransport{Command: cmd})
-	server := newServer(&databaseRuntime{revision: 1, spec: config.Config{Profiles: map[string]config.Profile{"dev": {Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}}}})
+	server := newServer(&databaseRuntime{revision: 1, spec: config.Config{Profiles: map[string]config.Profile{"dev": {Policy: config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}}}}})
 	ts := httptest.NewUnstartedServer(nil)
 	ts.Config.Handler = httpHandler(server, &config.HTTP{Address: ts.Listener.Addr().String(), Path: "/mcp", Token: "placeholder"})
 	ts.Start()

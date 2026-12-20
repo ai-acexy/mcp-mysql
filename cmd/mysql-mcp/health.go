@@ -51,7 +51,7 @@ func (h *poolHealth) update(connected bool) {
 }
 
 // Waiters cancel independently. Never cache the initiating caller's cancellation as a connection failure.
-func (p *profilePool) probe(ctx context.Context, force bool) *diagnostic {
+func (p *profilePool) probe(ctx context.Context, force bool, afterPing func() *diagnostic) *diagnostic {
 	h := &p.health
 	for {
 		h.mu.Lock()
@@ -77,18 +77,24 @@ func (p *profilePool) probe(ctx context.Context, force bool) *diagnostic {
 		h.probing = make(chan struct{})
 		h.mu.Unlock()
 		err := p.PingContext(ctx)
-		busy := err != nil && ctx.Err() != nil && p.busy()
 		result := pingReason(err)
+		busy := err != nil && ctx.Err() != nil && p.busy()
+		// 候选配置的额外检查与 Ping 共用一次缓存提交，避免短暂写入错误的成功状态。
+		if result == nil && afterPing != nil {
+			result = afterPing()
+		}
 		h.mu.Lock()
-		if start != h.generation {
+		if start == h.generation {
+			if !busy && (ctx.Err() == nil || context.Cause(ctx) == errProbeTimeout) {
+				h.failure = result
+				h.expires = time.Now().Add(healthTTL)
+			}
+		} else if afterPing == nil || result == nil {
+			// 新 SQL 结果优先于旧 Ping，但不能代替未完成或失败的模式检查。
+			result = healthChanged
 			if time.Now().Before(h.expires) {
 				result = h.failure
-			} else {
-				result = healthChanged
 			}
-		} else if !busy && (ctx.Err() == nil || context.Cause(ctx) == errProbeTimeout) {
-			h.failure = result
-			h.expires = time.Now().Add(healthTTL)
 		}
 		close(h.probing)
 		h.probing = nil

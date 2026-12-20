@@ -9,9 +9,14 @@ import (
 	ast "vitess.io/vitess/go/vt/sqlparser"
 )
 
-type Plan struct {
-	Write, DDL bool
-}
+type Plan uint8
+
+const (
+	invalidPlan Plan = iota
+	Read
+	Write
+	DDL
+)
 
 type Rejection struct{ Code, Hint string }
 
@@ -29,7 +34,7 @@ func missing(operation string) *Rejection {
 }
 
 // Reject only mode-independent errors early. The full AST covers comments, CTEs and compound permissions.
-func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
+func CheckRequest(sql string, p config.Policy, hasRevision bool) error {
 	if !validSQLText(sql) {
 		return unsupported("Check SQL text length, UTF-8 encoding and NUL bytes.")
 	}
@@ -74,45 +79,45 @@ func CheckRequest(sql string, p config.Profile, hasRevision bool) error {
 // The parser holds fixed dialect settings. Each call gets its own tokenizer.
 var parser, parserErr = ast.New(ast.Options{MySQLServerVersion: "8.4.0"})
 
-func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, error) {
-	a := authorization{profile: p}
+func Authorize(sql, modes string, p config.Policy, params ...string) (Plan, error) {
+	a := authorization{policy: p}
 	input, markers, err := a.parserInput(sql, modes)
 	if err != nil {
-		return Plan{}, unsupported(err.Error())
+		return invalidPlan, unsupported(err.Error())
 	}
 	if parserErr != nil {
-		return Plan{}, unsupported("MCP SQL parser unavailable.")
+		return invalidPlan, unsupported("MCP SQL parser unavailable.")
 	}
 	stmt, err := parser.ParseStrictDDL(input)
 	if err != nil {
 		// Diagnostics can contain SQL, and normalized offsets may differ from the original.
 		if pos, ok := err.(ast.PositionedErr); ok && input == sql && pos.Pos > 0 && pos.Pos <= len(sql)+1 {
 			prefix := sql[:pos.Pos-1]
-			return Plan{}, unsupported(fmt.Sprintf("The MCP parser could not parse the statement at line %d, column %d.", 1+strings.Count(prefix, "\n"), len(prefix)-strings.LastIndexByte(prefix, '\n')))
+			return invalidPlan, unsupported(fmt.Sprintf("The MCP parser could not parse the statement at line %d, column %d.", 1+strings.Count(prefix, "\n"), len(prefix)-strings.LastIndexByte(prefix, '\n')))
 		}
-		return Plan{}, unsupported("The MCP parser could not parse the statement in the session SQL mode.")
+		return invalidPlan, unsupported("The MCP parser could not parse the statement in the session SQL mode.")
 	}
 	if markers != len(params) {
-		return Plan{}, &Rejection{"INVALID_PARAMS", "Supply one string parameter per placeholder in SQL order."}
+		return invalidPlan, &Rejection{"INVALID_PARAMS", "Supply one string parameter per placeholder in SQL order."}
 	}
 	a.metadata = metadataSource(stmt)
 	if err := a.statement(stmt); err != nil {
-		return Plan{}, err
+		return invalidPlan, err
 	}
 	if len(p.TablePermissions) > 0 {
 		if err := a.tableStatement(stmt); err != nil {
-			return Plan{}, err
+			return invalidPlan, err
 		}
 	}
 	if err := ast.Walk(a.visit, stmt); err != nil {
-		return Plan{}, err
+		return invalidPlan, err
 	}
 	if err := checkPermissions(a.need, p.Operations()); err != nil {
-		return Plan{}, err
+		return invalidPlan, err
 	}
 	if a.metadata != nil {
 		if err := a.metadata.validate(p, params); err != nil {
-			return Plan{}, err
+			return invalidPlan, err
 		}
 	}
 	return a.plan, nil
@@ -120,13 +125,14 @@ func Authorize(sql, modes string, p config.Profile, params ...string) (Plan, err
 
 // The top-level statement determines execution. Combine permissions across all operations and read sources.
 type authorization struct {
-	profile    config.Profile
-	writeOnly  *ast.AliasedTableExpr
-	ctes       []string
-	quotedDual bool
-	metadata   *metadataQuery
-	plan       Plan
-	need       config.Permissions
+	policy      config.Policy
+	ddlDatabase ast.IdentifierCS
+	writeOnly   *ast.AliasedTableExpr
+	ctes        []string
+	quotedDual  bool
+	metadata    *metadataQuery
+	plan        Plan
+	need        config.Permissions
 }
 
 func checkPermissions(need, allow config.Permissions) error {
@@ -148,8 +154,10 @@ func checkPermissions(need, allow config.Permissions) error {
 func (a *authorization) statement(stmt ast.Statement) error {
 	switch n := stmt.(type) {
 	case *ast.Select, *ast.Union, *ast.Show, *ast.ExplainTab:
+		a.plan = Read
 		a.need.Select = true
 	case *ast.ExplainStmt:
+		a.plan = Read
 		if n.Type == ast.AnalyzeType {
 			return denied
 		}
@@ -160,20 +168,20 @@ func (a *authorization) statement(stmt ast.Statement) error {
 			return unsupported("MCP does not support this EXPLAIN target.")
 		}
 	case *ast.Insert:
-		a.plan.Write = true
+		a.plan = Write
 		a.need.Insert = true
 		a.need.Delete = n.Action == ast.ReplaceAct
 		a.need.Update = len(n.OnDup) > 0
 	case *ast.Update:
-		a.plan.Write = true
+		a.plan = Write
 		a.need.Update = true
 		a.need.Select = len(n.TableExprs) > 1
 	case *ast.Delete:
-		a.plan.Write = true
+		a.plan = Write
 		a.need.Delete = true
 		a.need.Select = len(n.TableExprs) > 1 || len(n.Targets) > 0
 	case ast.DDLStatement:
-		a.plan.DDL = true
+		a.plan = DDL
 		a.need.DDL = true
 		return a.ddl(n)
 	default:
@@ -183,14 +191,14 @@ func (a *authorization) statement(stmt ast.Statement) error {
 }
 
 func (a *authorization) schema(db string) error {
-	if db != "" && !slices.Contains(a.profile.Databases, db) {
+	if db != "" && !slices.Contains(a.policy.Databases, db) {
 		return denied
 	}
 	return nil
 }
 
 func (a *authorization) visit(node ast.SQLNode) (bool, error) {
-	if len(a.profile.TablePermissions) > 0 {
+	if len(a.policy.TablePermissions) > 0 {
 		if done, err := a.tableNode(node); done || err != nil {
 			return false, err
 		}
@@ -228,7 +236,7 @@ func (a *authorization) visit(node ast.SQLNode) (bool, error) {
 			return false, denied
 		}
 	case *ast.JoinTableExpr:
-		if a.plan.Write {
+		if a.plan == Write {
 			a.need.Select = true
 		}
 	case *ast.AliasedTableExpr:
@@ -262,8 +270,12 @@ func (a *authorization) visit(node ast.SQLNode) (bool, error) {
 				}
 			}
 		}
+	case *ast.JSONTableExpr, *ast.ParenTableExpr, *ast.ValuesStatement:
+		// 已知的容器节点，继续检查所有子节点。
+	case ast.TableExpr, ast.TableStatement, ast.SimpleTableExpr:
+		return false, unsupported("Unsupported table source.")
 	default:
-		if a.plan.DDL {
+		if a.plan == DDL {
 			return true, a.ddlNode(node)
 		}
 	}

@@ -26,7 +26,7 @@ func TestParserInput(t *testing.T) {
 }
 
 func TestReadOnlyStatements(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
 	valid := []string{
 		"SELECT '甲;乙'; # trailing",
 		"# note\nSELECT 1 AS `a-b`",

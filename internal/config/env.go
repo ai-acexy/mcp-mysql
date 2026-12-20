@@ -137,8 +137,17 @@ func (r *reader) profile(name string) Profile {
 		return Profile{}
 	}
 	p := Profile{
-		Databases:      dbs,
-		Database:       r.get("DEFAULT_DATABASE", dbs[0]),
+		Policy: Policy{
+			Databases: dbs,
+			Database:  r.get("DEFAULT_DATABASE", dbs[0]),
+			Allow: Permissions{
+				Select: r.flag("ALLOW_SELECT", true),
+				Insert: r.flag("ALLOW_INSERT", false),
+				Update: r.flag("ALLOW_UPDATE", false),
+				Delete: r.flag("ALLOW_DELETE", false),
+				DDL:    r.flag("ALLOW_DDL", false),
+			},
+		},
 		Description:    r.get("DESCRIPTION", name),
 		Address:        net.JoinHostPort(r.get("HOST", ""), r.get("PORT", "3306")),
 		User:           r.get("USER", ""),
@@ -150,13 +159,6 @@ func (r *reader) profile(name string) Profile {
 		MaxOpen:        r.number("MAX_OPEN_CONNS", 4),
 		ConnectTimeout: r.duration("CONNECT_TIMEOUT", "8s"),
 		QueryTimeout:   r.duration("QUERY_TIMEOUT", "15s"),
-		Allow: Permissions{
-			Select: r.flag("ALLOW_SELECT", true),
-			Insert: r.flag("ALLOW_INSERT", false),
-			Update: r.flag("ALLOW_UPDATE", false),
-			Delete: r.flag("ALLOW_DELETE", false),
-			DDL:    r.flag("ALLOW_DDL", false),
-		},
 	}
 	for _, limit := range []struct {
 		field, max string
@@ -229,15 +231,17 @@ func parseSettings(values map[string]string, rules map[string]TablePermissions) 
 		if len(p.TablePermissions) > 0 {
 			// 每个策略版本只汇总一次，避免在每条 SQL 的预检和终检遍历全部配置。
 			ops := p.Operations()
-			p.available = &ops
+			p.operationUnion = &ops
 		}
 		cfg.Profiles[name] = p
 	}
 	if r.err != nil {
 		return Config{}, r.err
 	}
-	if err := validate(cfg.Profiles); err != nil {
-		return Config{}, err
+	for _, name := range names {
+		if err := validateProfile(name, cfg.Profiles[name]); err != nil {
+			return Config{}, err
+		}
 	}
 	r.base = prefix
 	if transport == "http" {

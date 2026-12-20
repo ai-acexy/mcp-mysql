@@ -141,6 +141,32 @@ func TestTablePermissionYAML(t *testing.T) {
 	}
 }
 
+func TestConnectionIssueLocation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.yaml")
+	const base = "databases:\n  dev:\n    host: db.invalid\n    user: reader\n    password: placeholder\n    database: shop\n    "
+	for _, tc := range []struct{ setting, field string }{
+		{"port: 65536", "port"},
+		{"tls: {enabled: false, serverName: db.invalid}", "tls.enabled"},
+		{"proxy: {type: invalid}", "proxy.type"},
+		{"proxy: {type: socks5, host: proxy.invalid}", "proxy"},
+		{"proxy: {type: socks5, host: proxy.invalid, port: 0}", "proxy.port"},
+		{"ssh: {host: jump.invalid, user: u, agent: true, keyPassphrase: placeholder}", "ssh.keyPassphrase"},
+	} {
+		if err := os.WriteFile(path, []byte(base+tc.setting+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadYAML(path)
+		e, ok := err.(*ValidationError)
+		if !ok || len(e.Issues) != 1 || strings.Contains(err.Error(), "placeholder") {
+			t.Fatal("invalid connection diagnostic")
+		}
+		i := e.Issues[0]
+		if i.Profile != "dev" || i.Path != "databases.dev."+tc.field || i.Line != 7 || i.Column == 0 {
+			t.Errorf("expected %s on line 7, got %v", tc.field, i)
+		}
+	}
+}
+
 func TestTableNameDiagnostics(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "names.yaml")
 	load := func(dbs, rules string) Config {

@@ -26,7 +26,7 @@ func TestProfileCache(t *testing.T) {
 			return nil
 		}})}
 		defer pool.Close()
-		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": {}}}, dbs: map[string]*profilePool{"dev": pool}, revision: 1}
+		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": {}}}, pools: map[string]*profilePool{"dev": pool}, revision: 1}
 		var group sync.WaitGroup
 		for range 20 {
 			group.Go(func() {
@@ -65,10 +65,10 @@ func TestCancelledProbe(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var group sync.WaitGroup
-		group.Go(func() { pool.probe(ctx, false) })
+		group.Go(func() { pool.probe(ctx, false, nil) })
 		synctest.Wait()
 		group.Go(func() {
-			if pool.probe(t.Context(), false) != nil {
+			if pool.probe(t.Context(), false, nil) != nil {
 				t.Error("cancelled probe poisoned cache")
 			}
 		})
@@ -81,20 +81,49 @@ func TestCancelledProbe(t *testing.T) {
 	})
 }
 
+func TestModeFailureAndConcurrentExecution(t *testing.T) {
+	p := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { return nil }})}
+	defer p.Close()
+	failure := databaseError("check table name mode", errors.New("unavailable"))
+	got := p.probe(t.Context(), true, func() *diagnostic {
+		p.health.update(true)
+		return failure
+	})
+	if got != failure || p.probe(t.Context(), false, nil) != nil {
+		t.Fatal("mode failure must be reported without overwriting newer SQL health")
+	}
+}
+
+func TestFailedPingCannotSkipModeCheck(t *testing.T) {
+	p := &profilePool{}
+	p.DB = sql.OpenDB(probeDriver{ping: func(context.Context) error {
+		p.health.update(true)
+		return errors.New("ping failed")
+	}})
+	defer p.Close()
+	got := p.probe(t.Context(), true, func() *diagnostic {
+		t.Fatal("mode check ran after ping failure")
+		return nil
+	})
+	if got == nil || p.probe(t.Context(), false, nil) != nil {
+		t.Fatal("concurrent success cannot verify a pending mode check")
+	}
+}
+
 func TestBusyPoolAndRecovery(t *testing.T) {
 	pool := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { return nil }})}
 	defer pool.Close()
 	pool.SetMaxOpenConns(1)
 	c := borrow(t, pool.DB)
-	if pool.probe(t.Context(), false) != poolBusy {
+	if pool.probe(t.Context(), false, nil) != poolBusy {
 		t.Fatal("busy not identified")
 	}
 	c.Close()
-	if pool.probe(t.Context(), false) != nil {
+	if pool.probe(t.Context(), false, nil) != nil {
 		t.Fatal("busy cached as failure")
 	}
 	pool.health.update(false)
-	if pool.probe(t.Context(), false) != nil {
+	if pool.probe(t.Context(), false, nil) != nil {
 		t.Fatal("recovery failed")
 	}
 }
@@ -108,7 +137,7 @@ func TestColdAndIdleProbeTimeouts(t *testing.T) {
 			return nil
 		}})}
 		defer pool.Close()
-		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": {ConnectTimeout: 8 * time.Second}}}, dbs: map[string]*profilePool{"dev": pool}}
+		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": {ConnectTimeout: 8 * time.Second}}}, pools: map[string]*profilePool{"dev": pool}}
 		rt.probeProfiles(t.Context(), true)
 		rt.probeProfiles(t.Context(), true)
 		if len(budgets) != 2 || budgets[0] != 8*time.Second || budgets[1] != 3*time.Second {
@@ -130,7 +159,7 @@ func TestListDeadline(t *testing.T) {
 		defer slow.Close()
 		fast := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { return nil }})}
 		defer fast.Close()
-		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"fast": {}, "slow": {ConnectTimeout: time.Minute}}}, dbs: map[string]*profilePool{"fast": fast, "slow": slow}}
+		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"fast": {}, "slow": {ConnectTimeout: time.Minute}}}, pools: map[string]*profilePool{"fast": fast, "slow": slow}}
 		start := time.Now()
 		got := rt.list(t.Context()).Profiles
 		if time.Since(start) != 3*time.Second || !got[0].Available || got[1].Status != "unknown" || got[1].Failure != probePending {
@@ -152,17 +181,17 @@ func TestStaleProbeAndBusyStatus(t *testing.T) {
 	defer p.Close()
 	p.SetMaxOpenConns(1)
 	done := make(chan *diagnostic, 1)
-	go func() { done <- p.probe(t.Context(), false) }()
+	go func() { done <- p.probe(t.Context(), false, nil) }()
 	<-started
 	p.health.update(true)
 	close(release)
-	if d := <-done; d != nil || p.probe(t.Context(), false) != nil {
+	if d := <-done; d != nil || p.probe(t.Context(), false, nil) != nil {
 		t.Fatal("old failure replaced success", d)
 	}
 	p.health.update(false)
 	c := borrow(t, p.DB)
 	defer c.Close()
-	rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": {}}}, dbs: map[string]*profilePool{"dev": p}}
+	rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": {}}}, pools: map[string]*profilePool{"dev": p}}
 	info := rt.list(t.Context()).Profiles[0]
 	if info.Status != "unknown" || info.Available || info.Failure != poolBusy {
 		t.Fatalf("pool busy: %+v", info)

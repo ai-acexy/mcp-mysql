@@ -7,7 +7,7 @@ import (
 )
 
 func TestMetadataScope(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders", "users"}, Allow: config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders", "users"}, Allow: config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}}
 	const base = "SELECT * FROM information_schema.COLUMNS WHERE "
 	for _, tc := range []struct {
 		sql    string

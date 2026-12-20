@@ -9,7 +9,7 @@ import (
 
 func TestTablePermissions(t *testing.T) {
 	all := config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}
-	p := config.Profile{Database: "shop", Databases: []string{"shop", "acct"}, Allow: config.Permissions{Select: true}, TablePermissions: config.TablePermissions{
+	p := config.Policy{Database: "shop", Databases: []string{"shop", "acct"}, Allow: config.Permissions{Select: true}, TablePermissions: config.TablePermissions{
 		"shop": {"orders": all, "secret": {}, "logs": {Insert: true}, "edits": {Update: true, Delete: true}, "copy": {DDL: true, Insert: true}},
 		"acct": {"orders": {}, "users": {Select: true}},
 	}}
@@ -90,9 +90,41 @@ func TestTablePermissions(t *testing.T) {
 	test("", "INSERT INTO LOGS VALUES (1)")
 }
 
+func TestForeignKeyDatabase(t *testing.T) {
+	p := config.Policy{Database: "shop", Databases: []string{"shop", "acct"}, TablePermissions: config.TablePermissions{
+		"shop": {"child": {DDL: true}, "orders": {Select: true}},
+		"acct": {"child": {DDL: true}, "users": {Select: true}},
+	}}
+	for _, tc := range []struct {
+		child, parent string
+		allow         bool
+	}{
+		{"child", "orders", true}, {"child", "users", false},
+		{"acct.child", "orders", false}, {"acct.child", "users", true},
+		{"acct.child", "shop.orders", true}, {"acct.child", "shop.users", false},
+		{"acct.child", "outside.users", false}, {"shop.child", "acct.users", true},
+	} {
+		fk := "FOREIGN KEY(id) REFERENCES " + tc.parent + "(id)"
+		for _, q := range []string{
+			"CREATE TABLE " + tc.child + " (id INT, " + fk + ")",
+			"ALTER TABLE " + tc.child + " ADD " + fk,
+		} {
+			_, err := Authorize(q, "", p)
+			if tc.allow && err != nil || !tc.allow && err != denied {
+				t.Errorf("%s: allowed=%v, got %v", q, tc.allow, err)
+			}
+		}
+	}
+	// DDL 的目标库不能改变取数查询的默认库。
+	p.TablePermissions["acct"]["child"] = config.Permissions{DDL: true, Insert: true}
+	if _, err := Authorize("CREATE TABLE acct.child AS SELECT * FROM orders", "", p); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTableScopeAndCase(t *testing.T) {
 	allow := config.Permissions{Select: true, Update: true, Delete: true}
-	base := config.Profile{Database: "shop", Databases: []string{"shop", "acct"}, TablePermissions: config.TablePermissions{
+	base := config.Policy{Database: "shop", Databases: []string{"shop", "acct"}, TablePermissions: config.TablePermissions{
 		"shop": {"Orders": allow, "ref": {Select: true}, "DUAL": {Select: true}},
 		"acct": {"Orders": {}, "dual": {Select: true}},
 	}}
@@ -145,7 +177,7 @@ func TestTableScopeAndCase(t *testing.T) {
 		}
 		check("UPDATE Orders a JOIN ref A ON TRUE SET a.id=1", "", !fold)
 	}
-	noRead := config.Profile{Database: "shop", Databases: []string{"shop"}, TablePermissions: config.TablePermissions{"shop": {"logs": {Insert: true}}}}
+	noRead := config.Policy{Database: "shop", Databases: []string{"shop"}, TablePermissions: config.TablePermissions{"shop": {"logs": {Insert: true}}}}
 	for _, q := range []string{"SELECT 1", "WITH a AS (SELECT 1) SELECT * FROM a", "INSERT INTO logs SELECT 1"} {
 		var rejection *Rejection
 		if _, err := Authorize(q, "", noRead); !errors.As(err, &rejection) || rejection.Code != "PERMISSION_DENIED" {

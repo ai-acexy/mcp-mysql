@@ -14,6 +14,7 @@ const (
 )
 
 var serverBusy = problem("POOL", "SERVER_BUSY", "Tool call or byte budget exhausted.", "Wait for active calls to finish.")
+var invalidArguments = problem("REQUEST", "INVALID_PARAMS", "Invalid tool arguments.", "Check required fields, names and types against the tool schema. Use a string array for SQL parameters.")
 var configurationChanged = problem("CONFIG", "CONFIGURATION_CHANGED", "Profile configuration changed.", "Call list_database_profiles and confirm the target before executing SQL.")
 
 // Limit calls before the SDK decodes tool arguments. Reserve control slots so pool waits cannot block them.
@@ -45,15 +46,21 @@ func limitToolCalls(next mcp.MethodHandler) mcp.MethodHandler {
 			mu.Unlock()
 		}()
 		if carrier, ok := ctx.Value(httpRequestKey{}).(context.Context); ok {
-			ctx, cancel := context.WithCancel(ctx)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
 			defer cancel()
 			stop := context.AfterFunc(carrier, cancel)
 			defer stop()
 			if err := carrier.Err(); err != nil {
 				return toolFailure(err), nil
 			}
-			return next(ctx, method, req)
 		}
-		return next(ctx, method, req)
+		result, err := next(ctx, method, req)
+		// SDK 在调用类型化处理器前用 SetError 返回校验错误，正文可能含输入原值。
+		// 业务错误统一由 toolFailure 构建，不携带 SDK 的底层错误。
+		if out, ok := result.(*mcp.CallToolResult); ok && out != nil && out.GetError() != nil {
+			return toolFailure(invalidArguments), nil
+		}
+		return result, err
 	}
 }

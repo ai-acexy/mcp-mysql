@@ -59,7 +59,7 @@ func TestMatrix(t *testing.T) {
 		"CREATE TABLE t REPLACE AS SELECT id FROM users.u":                                   ddl | sel | ins | del,
 		"INSERT INTO t SELECT j.v FROM JSON_TABLE(?, '$[*]' COLUMNS(v INT PATH '$')) j":      ins | sel,
 	}
-	p := config.Profile{Database: "orders", Databases: []string{"orders", "users"}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders", "users"}}
 	for sql, need := range cases {
 		params := make([]string, strings.Count(sql, "?"))
 		for mask := 0; mask < 32; mask++ {
@@ -80,7 +80,7 @@ func TestMatrix(t *testing.T) {
 }
 
 func TestBoundaries(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders", "users"}, Allow: config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders", "users"}, Allow: config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}}
 	for _, sql := range []string{
 		"SELECT * FROM outside.t",
 		"SELECT * FROM `outside`.`a.b`",
@@ -110,7 +110,7 @@ func TestBoundaries(t *testing.T) {
 }
 
 func TestModesAndSpecialCharacters(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders", "用户库"}, Allow: config.Permissions{Select: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders", "用户库"}, Allow: config.Permissions{Select: true}}
 	modes := "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
 	for _, tc := range []struct{ sql, mode string }{
 		{"SELECT * FROM `用户库`.`a.b` WHERE name=?", modes},
@@ -138,7 +138,7 @@ func TestModesAndSpecialCharacters(t *testing.T) {
 }
 
 func TestMySQLExpressions(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
 	for _, sql := range []string{
 		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) SELECT * FROM c",
 		"SELECT ROW_NUMBER() OVER (PARTITION BY v ORDER BY id) FROM orders.t",
@@ -150,14 +150,14 @@ func TestMySQLExpressions(t *testing.T) {
 		"SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS(e INT EXISTS PATH '$', v INT PATH '$' NULL ON EMPTY ERROR ON ERROR)) j",
 		"SELECT j.v FROM (SELECT doc FROM orders.u LIMIT 1) d JOIN JSON_TABLE(d.doc, '$[*]' COLUMNS(v INT PATH '$')) j ON TRUE",
 	} {
-		if plan, err := Authorize(sql, "", p); err != nil || plan != (Plan{}) {
+		if plan, err := Authorize(sql, "", p); err != nil || plan != Read {
 			t.Errorf("%s: %+v %v", sql, plan, err)
 		}
 	}
 }
 
 func TestDirectReferences(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true, Insert: true, Update: true, Delete: true, DDL: true}}
 	for _, sql := range []string{
 		"SELECT j.v FROM (SELECT doc FROM outside.u LIMIT 1) d JOIN JSON_TABLE(d.doc, '$[*]' COLUMNS(v INT PATH '$')) j ON TRUE",
 		"SELECT d.id FROM orders.t t JOIN LATERAL (SELECT id FROM outside.u u WHERE u.id=t.id) d ON TRUE",
@@ -194,7 +194,7 @@ func TestDirectReferences(t *testing.T) {
 }
 
 func TestPermissionError(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true, Insert: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true, Insert: true}}
 	for sql, need := range map[string]string{"UPDATE t SET id=1": "UPDATE", "REPLACE INTO t VALUES (1)": "DELETE", "CREATE TABLE t (id INT)": "DDL", "SELECT * FROM secret.t": "permitted scope"} {
 		_, err := Authorize(sql, "", p, make([]string, strings.Count(sql, "?"))...)
 		if err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") || !strings.Contains(err.Error(), need) || strings.Contains(err.Error(), "secret") {
@@ -204,7 +204,7 @@ func TestPermissionError(t *testing.T) {
 }
 
 func TestCreateTableAutoIncrement(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true}}
 	for _, sql := range []string{
 		`CREATE TABLE items (
 			id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -218,7 +218,7 @@ func TestCreateTableAutoIncrement(t *testing.T) {
 		) ENGINE=InnoDB AUTO_INCREMENT=100000000 COMMENT='配置'`,
 		"CREATE TABLE `orders`.`links` (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, a INT, b INT, UNIQUE KEY uk_a (a), KEY idx_b (b)) AUTO_INCREMENT 100000000 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;",
 	} {
-		if plan, err := Authorize(sql, "STRICT_TRANS_TABLES", p); err != nil || !plan.DDL {
+		if plan, err := Authorize(sql, "STRICT_TRANS_TABLES", p); err != nil || plan != DDL {
 			t.Errorf("expected DDL plan, got %+v, %v", plan, err)
 		}
 	}
@@ -236,7 +236,7 @@ func TestCreateTableAutoIncrement(t *testing.T) {
 }
 
 func TestUnsupportedDiagnostics(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true}}
 	const table = "CREATE TABLE private_name(id INT PRIMARY KEY) "
 	for _, tc := range []struct{ sql, mode, hint string }{
 		{table + "ENGINE=InnoDB AUTO_INCREMENT=9 CONNECTION='private_value'", "", "CREATE TABLE option #3"},
@@ -256,7 +256,7 @@ func TestUnsupportedDiagnostics(t *testing.T) {
 }
 
 func TestTableOptions(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true}}
 	for _, prefix := range []string{"CREATE TABLE t(id INT PRIMARY KEY) ", "ALTER TABLE orders.t "} {
 		for _, options := range []string{
 			"ROW_FORMAT=DYNAMIC AUTO_INCREMENT=100000000 COMMENT='a;b'",
@@ -265,7 +265,7 @@ func TestTableOptions(t *testing.T) {
 			"COMPRESSION='zlib' PACK_KEYS=DEFAULT DELAY_KEY_WRITE=1",
 			"STATS_PERSISTENT=1 STATS_AUTO_RECALC=DEFAULT STATS_SAMPLE_PAGES=5",
 		} {
-			if plan, err := Authorize(prefix+options, "", p); err != nil || !plan.DDL {
+			if plan, err := Authorize(prefix+options, "", p); err != nil || plan != DDL {
 				t.Errorf("%s%s: %+v %v", prefix, options, plan, err)
 			}
 		}
@@ -284,7 +284,7 @@ func TestTableOptions(t *testing.T) {
 }
 
 func TestScopedStatements(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true, Select: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{DDL: true, Select: true}}
 	for _, stmt := range []string{
 		"ALTER TABLE t RENAME COLUMN a TO b, RENAME INDEX x TO y",
 		"ALTER TABLE t ALTER COLUMN a SET DEFAULT 1, ALTER COLUMN b DROP DEFAULT",
@@ -323,7 +323,7 @@ func TestScopedStatements(t *testing.T) {
 }
 
 func TestPlaceholderCount(t *testing.T) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
 	const stmt = "SELECT '?' AS literal, ? AS value /* ? */"
 	for n := 0; n <= 2; n++ {
 		_, err := Authorize(stmt, "", p, make([]string, n)...)
@@ -334,7 +334,7 @@ func TestPlaceholderCount(t *testing.T) {
 }
 
 func BenchmarkAuthorize(b *testing.B) {
-	p := config.Profile{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
+	p := config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, err := Authorize("SELECT a.id FROM items a JOIN stock s ON a.id=s.id WHERE a.id=?", "", p, "1"); err != nil {

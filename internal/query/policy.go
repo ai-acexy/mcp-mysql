@@ -152,7 +152,7 @@ func (a *authorization) parserInput(sql, modes string) (string, int, error) {
 			}
 			cur := sql[start:i]
 			// Vitess 会把未加引号的 DUAL 转成小写。限定名中的真实实体需保留原始大小写。
-			if prev == "." && len(a.profile.TablePermissions) != 0 && strings.EqualFold(cur, "dual") && cur != "dual" {
+			if prev == "." && len(a.policy.TablePermissions) != 0 && strings.EqualFold(cur, "dual") && cur != "dual" {
 				normalized.WriteString(sql[copied:start])
 				normalized.WriteByte('`')
 				normalized.WriteString(cur)

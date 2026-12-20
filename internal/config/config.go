@@ -1,8 +1,6 @@
 package config
 
 import (
-	"errors"
-	"fmt"
 	"net"
 	"os"
 	"strconv"
@@ -17,18 +15,23 @@ type Config struct {
 	Profiles      map[string]Profile
 }
 
+// Policy 只包含授权所需的信息，SQL 分析不接触连接凭据和网络配置。
+type Policy struct {
+	Database         string
+	Databases        []string
+	Allow            Permissions
+	TablePermissions TablePermissions
+	FoldTableNames   bool
+	operationUnion   *Permissions
+}
+
 type Profile struct {
+	Policy
 	password                     string
-	Databases                    []string
 	Description                  string
-	Allow                        Permissions
-	TablePermissions             TablePermissions
-	available                    *Permissions
-	FoldTableNames               bool
 	ConnectTimeout, QueryTimeout time.Duration
 	MaxRows, MaxOpen, MaxBytes   int
 	Address                      string
-	Database                     string
 	User                         string
 	PasswordEnv                  string
 	CAFile                       string
@@ -41,9 +44,9 @@ type Profile struct {
 type TablePermissions map[string]map[string]Permissions
 
 // 仅用于连接可见性和早期拒绝。最终授权必须分别核对每个对象。
-func (p Profile) Operations() Permissions {
-	if p.available != nil {
-		return *p.available
+func (p Policy) Operations() Permissions {
+	if p.operationUnion != nil {
+		return *p.operationUnion
 	}
 	ops := p.Allow
 	for _, tables := range p.TablePermissions {
@@ -76,56 +79,66 @@ type SSH struct {
 	Agent            bool
 }
 
-func validateEndpoint(value string) error {
+func validateEndpoint(base, value string) error {
 	host, port, err := net.SplitHostPort(value)
 	if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \r\n\t") {
-		return errors.New("must be a host:port")
+		return &settingError{base + "HOST", "Supply a valid host name or IP address."}
 	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n < 1 || n > 65535 {
-		return errors.New("port must be 1–65535")
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return &settingError{base + "PORT", "Supply a decimal port from 1 to 65535."}
 	}
 	return nil
 }
 
-func validate(profiles map[string]Profile) error {
-	for name, p := range profiles {
-		for _, db := range p.Databases {
-			if !validDatabase(db) {
-				return fmt.Errorf("profile %s: invalid database", name)
-			}
+func validateProfile(name string, p Profile) error {
+	base := prefix + strings.ToUpper(name) + "_"
+	for _, db := range p.Databases {
+		if !validDatabase(db) {
+			return &settingError{base + "DATABASE", "Use non-system database names without wildcards."}
 		}
-		if err := validateEndpoint(p.Address); err != nil {
-			return fmt.Errorf("profile %s database address: %w", name, err)
+	}
+	if err := validateEndpoint(base, p.Address); err != nil {
+		return err
+	}
+	if p.User == "" {
+		return &settingError{base + "USER", "Supply the database user."}
+	}
+	if p.PasswordEnv == "" {
+		return &settingError{base + "PASSWORD", "Supply the database password."}
+	}
+	if !p.TLSEnabled && (p.CAFile != "" || p.TLSServerName != "") {
+		return &settingError{base + "TLS_ENABLED", "Enable TLS when specifying a CA file or server name."}
+	}
+	if pr := p.Proxy; pr != nil {
+		if pr.Type != "socks5" && pr.Type != "http-connect" && pr.Type != "https-connect" {
+			return &settingError{base + "PROXY_TYPE", "Use socks5, http-connect or https-connect."}
 		}
-		if p.Database == "" || p.User == "" || p.PasswordEnv == "" {
-			return fmt.Errorf("profile %s needs database, user, password", name)
+		if err := validateEndpoint(base+"PROXY_", pr.Address); err != nil {
+			return err
 		}
-		if !p.TLSEnabled && (p.CAFile != "" || p.TLSServerName != "") {
-			return fmt.Errorf("profile %s: TLS settings conflict with disabled TLS", name)
+		if pr.User == "" && pr.PasswordEnv != "" {
+			return &settingError{base + "PROXY_PASSWORD", "Set both proxy user and password."}
 		}
-		if p.Proxy != nil {
-			if p.Proxy.Type != "socks5" && p.Proxy.Type != "http-connect" && p.Proxy.Type != "https-connect" {
-				return fmt.Errorf("profile %s: unknown proxy type", name)
-			}
-			if err := validateEndpoint(p.Proxy.Address); err != nil {
-				return fmt.Errorf("profile %s proxy: %w", name, err)
-			}
-			if (p.Proxy.User == "") != (p.Proxy.PasswordEnv == "") {
-				return fmt.Errorf("profile %s: proxy user and password must be set together", name)
-			}
-			if p.Proxy.Type == "http-connect" && p.Proxy.User != "" {
-				return fmt.Errorf("profile %s: proxy authentication requires https-connect or socks5", name)
-			}
+		if pr.User != "" && pr.PasswordEnv == "" {
+			return &settingError{base + "PROXY_USER", "Set both proxy user and password."}
 		}
-		if p.SSH != nil {
-			s := p.SSH
-			if err := validateEndpoint(s.Address); err != nil {
-				return fmt.Errorf("profile %s ssh: %w", name, err)
-			}
-			if s.User == "" || s.Agent == (s.KeyFile != "") || (s.Agent && s.KeyPassphraseEnv != "") {
-				return fmt.Errorf("profile %s: ssh requires user and exactly one of agent and keyFile", name)
-			}
+		if pr.Type == "http-connect" && pr.User != "" {
+			return &settingError{base + "PROXY_TYPE", "Proxy authentication requires https-connect or socks5."}
+		}
+	}
+	if s := p.SSH; s != nil {
+		if err := validateEndpoint(base+"SSH_", s.Address); err != nil {
+			return err
+		}
+		if s.User == "" {
+			return &settingError{base + "SSH_USER", "Supply the SSH user."}
+		}
+		if s.Agent == (s.KeyFile != "") {
+			return &settingError{base + "SSH_AGENT", "Use exactly one of SSH agent and key file."}
+		}
+		if s.Agent && s.KeyPassphraseEnv != "" {
+			return &settingError{base + "SSH_KEY_PASSPHRASE", "A key passphrase requires a key file."}
 		}
 	}
 	return nil
@@ -152,7 +165,7 @@ func (s SSH) Passphrase() string {
 
 // 仅在不区分大小写的物理会话创建索引。库名仍按声明精确匹配。
 // 无法证明与服务器的非 ASCII 折叠一致时，不回退到默认权限。
-func (p *Profile) FoldTables() bool {
+func (p *Policy) FoldTables() bool {
 	seen := map[string]bool{}
 	for _, db := range p.Databases {
 		key := strings.ToLower(db)
@@ -186,7 +199,7 @@ func asciiName(s string) bool {
 	return true
 }
 
-func (p Profile) PermissionsFor(db, name string) Permissions {
+func (p Policy) PermissionsFor(db, name string) Permissions {
 	if p.FoldTableNames {
 		if !asciiName(name) {
 			return Permissions{}

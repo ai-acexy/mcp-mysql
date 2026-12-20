@@ -133,6 +133,12 @@ func (s *yamlSettings) group(l location, group, base string) {
 			s.group(field, "profile", prefix+strings.ToUpper(k)+"_")
 		case group == "root" && (k == "databases" || k == "http"),
 			group == "profile" && (k == "limits" || k == "proxy" || k == "ssh" || k == "tls" && v.Kind == yaml.MappingNode):
+			// 组合配置缺少子字段时，仍可定位到所属映射。
+			if k == "ssh" || k == "proxy" {
+				for _, suffix := range yamlFields[k] {
+					s.fields[base+suffix] = field
+				}
+			}
 			s.group(field, k, base)
 		case group == "profile" && k == "permissions":
 			ops := s.permissions(field).Names()

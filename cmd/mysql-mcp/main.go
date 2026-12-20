@@ -23,7 +23,7 @@ import (
 // Release builds inject the package version with -ldflags.
 var version = "dev"
 
-func pool(p config.Profile) (*profilePool, error) {
+func newProfilePool(p config.Profile) (*profilePool, error) {
 	password := p.Password()
 	if password == "" {
 		return nil, errors.New("MySQL password environment variable is empty")
@@ -36,7 +36,6 @@ func pool(p config.Profile) (*profilePool, error) {
 	// Use sanitized diagnostics because the driver may log raw addresses when closing an interrupted connection.
 	c.Logger = &mysql.NopLogger{}
 	c.User, c.Passwd, c.Net, c.Addr, c.DBName = p.User, password, "tcp", p.Address, p.Database
-	c.Timeout = p.ConnectTimeout
 	// SSH channels may lack independent read and write deadlines. The request context still bounds total time.
 	if p.SSH == nil {
 		c.ReadTimeout = p.QueryTimeout
@@ -75,7 +74,7 @@ func pool(p config.Profile) (*profilePool, error) {
 		return nil, err
 	}
 	db := &profilePool{}
-	db.DB = sql.OpenDB(sessionConnector{Connector: conn})
+	db.DB = sql.OpenDB(sessionConnector{Connector: conn, connectTimeout: p.ConnectTimeout})
 	db.SetMaxOpenConns(p.MaxOpen)
 	db.SetMaxIdleConns(min(2, p.MaxOpen))
 	db.SetConnMaxIdleTime(2 * time.Minute)
@@ -107,7 +106,7 @@ func start() error {
 		if !ok {
 			return errors.New("unknown profile")
 		}
-		db, err := pool(p)
+		db, err := newProfilePool(p)
 		if err != nil {
 			return poolError(err)
 		}

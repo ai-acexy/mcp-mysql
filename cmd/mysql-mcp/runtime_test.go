@@ -36,7 +36,7 @@ func TestReloadDatabase(t *testing.T) {
 	rt := newRuntime(spec)
 	initial := rt.revision
 	defer rt.close()
-	stable, prior := rt.dbs["stable"], rt.dbs["dev"]
+	stable, prior := rt.pools["stable"], rt.pools["dev"]
 	st, ct := mcp.NewInMemoryTransports()
 	ss, err := newServer(rt).Connect(t.Context(), st, nil)
 	if err != nil {
@@ -73,13 +73,13 @@ func TestReloadDatabase(t *testing.T) {
 	for _, bad := range []string{"databases: [placeholder", "transport: http\nhttp: {token: placeholder, profiles: [stable]}\n" + base, base + "  invalid: {host: 127.0.0.1, port: 1, database: a, user: u, password: placeholder, permissions: [unknown]}"} {
 		write(bad)
 		msg := callMCP(t, cs, "reload_database", map[string]any{}, true)
-		if !strings.Contains(msg, "Previous configuration remains active") || strings.Contains(msg, "placeholder") || strings.Contains(msg, path) || rt.revision != initial || rt.dbs["dev"] != prior {
+		if !strings.Contains(msg, "Previous configuration remains active") || strings.Contains(msg, "placeholder") || strings.Contains(msg, path) || rt.revision != initial || rt.pools["dev"] != prior {
 			t.Fatal("reload rollback", msg)
 		}
 	}
 	write(base + "  dev:\n    host: db.invalid\n    user: u\n    password: placeholder\n    database: [a, b]\n    tablePermissions:\n      - {permissions: [select], tables: {a: [x]}}\n      - {permissions: [typo], tables: {a: [x]}}\n      - {permissions: [], tables: [y]}\n")
 	badReload, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "reload_database", Arguments: map[string]any{}})
-	if err != nil || !badReload.IsError || badReload.StructuredContent == nil || rt.revision != initial || rt.dbs["dev"] != prior {
+	if err != nil || !badReload.IsError || badReload.StructuredContent == nil || rt.revision != initial || rt.pools["dev"] != prior {
 		t.Fatal("invalid permission reload did not roll back")
 	}
 	var details diagnostic
@@ -111,7 +111,7 @@ func TestReloadDatabase(t *testing.T) {
 		t.Fatal(msg)
 	}
 	checkTools()
-	if rt.dbs["stable"] != stable || rt.dbs["dev"] == prior {
+	if rt.pools["stable"] != stable || rt.pools["dev"] == prior {
 		t.Error("pool reuse")
 	}
 	msg = callMCP(t, cs, "list_database_profiles", map[string]any{}, false)
@@ -222,12 +222,12 @@ func TestIsolatedProfiles(t *testing.T) {
 	rt := newRuntime(spec)
 	initial := rt.revision
 	defer rt.close()
-	if rt.dbs["bad"] != nil || rt.dbs["good"] == nil {
+	if rt.pools["bad"] != nil || rt.pools["good"] == nil {
 		t.Fatal("failed pool affected healthy profile")
 	}
-	rt.dbs["good"].Close()
+	rt.pools["good"].Close()
 	var calls atomic.Int32
-	rt.dbs["good"] = &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { calls.Add(1); return nil }})}
+	rt.pools["good"] = &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { calls.Add(1); return nil }})}
 	check := func(l profileList) {
 		t.Helper()
 		if len(l.Profiles) != 2 || l.Profiles[0].Available || !strings.Contains(l.Profiles[0].Failure.Error(), "TLS CA") || strings.Contains(l.Profiles[0].Failure.Error(), path) || !l.Profiles[1].Available || l.Profiles[1].Failure != nil {
@@ -235,7 +235,7 @@ func TestIsolatedProfiles(t *testing.T) {
 		}
 	}
 	check(rt.list(t.Context()))
-	if _, err := rt.execute(t.Context(), statement{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "MYSQL_TLS_FAILED") {
+	if _, err := rt.execute(t.Context(), executeInput{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "MYSQL_TLS_FAILED") {
 		t.Fatal(err)
 	}
 	result, err := rt.reload(t.Context())
@@ -254,14 +254,14 @@ func TestIsolatedProfiles(t *testing.T) {
 	}
 	write(bad)
 	result, err = rt.reload(t.Context())
-	if err != nil || len(result.Profiles) != 1 || result.Profiles[0].Available || len(rt.dbs) != 0 {
+	if err != nil || len(result.Profiles) != 1 || result.Profiles[0].Available || len(rt.pools) != 0 {
 		t.Fatal("all unavailable configuration", err)
 	}
 }
 
 func TestProbeFailures(t *testing.T) {
 	spec := config.Config{Profiles: map[string]config.Profile{"failed": {}, "slow": {}, "works": {}}}
-	dbs := map[string]*profilePool{}
+	pools := map[string]*profilePool{}
 	for name, ping := range map[string]func(context.Context) error{
 		"failed": func(context.Context) error { return errors.New("private connection details") },
 		"slow":   func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
@@ -269,11 +269,11 @@ func TestProbeFailures(t *testing.T) {
 	} {
 		db := sql.OpenDB(probeDriver{ping: ping})
 		defer db.Close()
-		dbs[name] = &profilePool{DB: db}
+		pools[name] = &profilePool{DB: db}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	rt := databaseRuntime{spec: spec, dbs: dbs, revision: 1}
+	rt := databaseRuntime{spec: spec, pools: pools, revision: 1}
 	got := rt.list(ctx).Profiles
 	if got[0].Available || got[0].Failure == nil || strings.Contains(got[0].Failure.Error(), "private") || got[1].Available || !strings.Contains(got[1].Failure.Error(), "deadline") || !got[2].Available {
 		t.Error("ping isolation or redaction failed")
@@ -304,14 +304,14 @@ func TestReloadDrainsOutsideLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := &pendingSession{started: make(chan struct{}), finish: make(chan struct{})}
-	old := &profilePool{DB: sql.OpenDB(sessionConnector{countingConnector{session: session}})}
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: 5 * time.Second, MaxBytes: 256, MaxRows: 1}
-	rt := databaseRuntime{revision: 1, spec: config.Config{YAMLPath: path, Profiles: map[string]config.Profile{"old": p}}, dbs: map[string]*profilePool{"old": old}}
+	old := &profilePool{DB: sql.OpenDB(sessionConnector{Connector: countingConnector{session: session}})}
+	p := config.Profile{Policy: config.Policy{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}}, QueryTimeout: 5 * time.Second, MaxBytes: 256, MaxRows: 1}
+	rt := databaseRuntime{revision: 1, spec: config.Config{YAMLPath: path, Profiles: map[string]config.Profile{"old": p}}, pools: map[string]*profilePool{"old": old}}
 	rt.active, rt.expire = context.WithCancel(t.Context())
 	defer rt.close()
 	query := make(chan error, 1)
 	go func() {
-		_, err := rt.execute(t.Context(), statement{Profile: "old", SQL: "SELECT 1"})
+		_, err := rt.execute(t.Context(), executeInput{Profile: "old", SQL: "SELECT 1"})
 		query <- err
 	}()
 	select {
@@ -395,11 +395,11 @@ func TestTableNameModeReload(t *testing.T) {
 			}
 			rt := newRuntime(spec)
 			defer rt.close()
-			rt.dbs["dev"].Close()
+			rt.pools["dev"].Close()
 			s := &nameModeSession{mode: tc.mode}
 			s.fail = tc.fail
 			db := &profilePool{DB: sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})}
-			rt.dbs["dev"] = db
+			rt.pools["dev"] = db
 			initial := rt.revision
 			rt.list(t.Context())
 			if len(s.calls) != 0 {
@@ -413,6 +413,10 @@ func TestTableNameModeReload(t *testing.T) {
 				if err != nil || out.ConnectionVerified || out.Revision != initial+1 || out.Profiles[0].Available || strings.Contains(out.Profiles[0].Failure.Error(), "private") {
 					t.Fatal("mode query failure must be reported as unavailable", err)
 				}
+				listed := rt.list(t.Context()).Profiles[0]
+				if listed.Available || listed.Failure == nil || listed.Failure.Code != out.Profiles[0].Failure.Code || len(s.calls) != 1 {
+					t.Fatal("a cached ping hid the failed mode check")
+				}
 				return
 			}
 			if tc.mode == 0 {
@@ -421,13 +425,13 @@ func TestTableNameModeReload(t *testing.T) {
 				}
 			} else {
 				var d *diagnostic
-				if !errors.As(err, &d) || d.Code != "RELOAD_FAILED" || len(d.Issues) != 1 || d.Issues[0].Code != "TABLE_NAME_CONFLICT" || d.Issues[0].Line != 10 || d.Issues[0].RelatedLine != 9 || rt.revision != initial || rt.dbs["dev"] != db {
+				if !errors.As(err, &d) || d.Code != "RELOAD_FAILED" || len(d.Issues) != 1 || d.Issues[0].Code != "TABLE_NAME_CONFLICT" || d.Issues[0].Line != 10 || d.Issues[0].RelatedLine != 9 || rt.revision != initial || rt.pools["dev"] != db {
 					t.Fatal("conflicting reload", err)
 				}
 			}
 			// 冷启动没有候选探测，物理会话仍须独立防止错误规则生效。
 			for _, name := range []string{"Orders", "orders"} {
-				_, err := rt.execute(t.Context(), statement{Profile: "dev", SQL: "SELECT * FROM " + name})
+				_, err := rt.execute(t.Context(), executeInput{Profile: "dev", SQL: "SELECT * FROM " + name})
 				switch {
 				case tc.mode != 0:
 					if err == nil || !strings.Contains(err.Error(), "TABLE_NAME_CONFLICT") {
@@ -451,16 +455,16 @@ func TestTableNameSessionReuse(t *testing.T) {
 	for _, mode := range []int64{0, 1, 2} {
 		s := &nameModeSession{mode: mode}
 		db := &profilePool{DB: sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})}
-		p := config.Profile{Database: "d", Databases: []string{"d"}, QueryTimeout: time.Second, MaxRows: 10, MaxBytes: 256,
-			TablePermissions: config.TablePermissions{"d": {"Orders": {Select: true}}}}
-		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": p}}, dbs: map[string]*profilePool{"dev": db}}
+		p := config.Profile{QueryTimeout: time.Second, MaxRows: 10, MaxBytes: 256,
+			Policy: config.Policy{Database: "d", Databases: []string{"d"}, TablePermissions: config.TablePermissions{"d": {"Orders": {Select: true}}}}}
+		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": p}}, pools: map[string]*profilePool{"dev": db}}
 		_, invalid := rt.probeProfiles(t.Context(), true)
 		if invalid != nil || len(s.calls) != 0 {
 			t.Fatal("unexpected name probe")
 		}
 		for _, name := range []string{"Orders", "orders", "ORDERS", "items", "Orders"} {
 			count := len(s.calls)
-			stmt := statement{Profile: "dev", SQL: "SELECT * FROM " + name}
+			stmt := executeInput{Profile: "dev", SQL: "SELECT * FROM " + name}
 			_, err := rt.execute(t.Context(), stmt)
 			if name == "items" || mode == 0 && name != "Orders" {
 				if err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") || len(s.calls) != count {
