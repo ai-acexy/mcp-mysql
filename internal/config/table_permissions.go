@@ -20,6 +20,11 @@ type Issue struct {
 	Profile     string `json:"-"`
 }
 
+func ValidTableName(name string) bool {
+	return name != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 64 &&
+		strings.TrimSpace(name) == name && !strings.ContainsAny(name, "*./\\\x00\r\n")
+}
+
 type ValidationError struct {
 	Issues    []Issue
 	Truncated bool
@@ -169,7 +174,7 @@ func (e *ValidationError) tableGroups(l location, dbs []string, conflicts *Valid
 			}
 			for i, t := range entries.node.Content {
 				name := t.Value
-				if t.Kind != yaml.ScalarNode || t.Tag != "!!str" || name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > 64 || strings.TrimSpace(name) != name || strings.ContainsAny(name, "*./\\\x00\r\n") {
+				if t.Kind != yaml.ScalarNode || t.Tag != "!!str" || !ValidTableName(name) {
 					e.add(entries.item(t, i), "INVALID_TABLE_NAME", "Invalid table name.", "Use an exact unqualified name of 1–64 characters without wildcards.", 0)
 					continue
 				}

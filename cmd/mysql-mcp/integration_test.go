@@ -37,6 +37,9 @@ func TestLocalMySQL(t *testing.T) {
 	if port == "" || user == "" || password == "" {
 		t.Skip("local integration settings missing")
 	}
+	if port != "13306" {
+		t.Fatal("integration tests require the disposable local instance")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cfg := mysql.NewConfig()
@@ -90,7 +93,7 @@ func TestLocalMySQL(t *testing.T) {
 	cleanup("DROP USER " + account)
 	setup("grant reader", "GRANT SELECT ON "+a+".* TO "+account)
 	t.Setenv("MYSQL_TEST_READER_SECRET", secret)
-	p := config.Profile{Address: cfg.Addr, User: user, PasswordEnv: "MYSQL_TEST_PASSWORD", Database: a, Databases: []string{a}, Allow: config.Permissions{Select: true}, MaxOpen: 2, MaxRows: 500, MaxBytes: 524288, ConnectTimeout: 4 * time.Second, QueryTimeout: 6 * time.Second}
+	p := config.Profile{Address: cfg.Addr, User: user, PasswordEnv: "MYSQL_TEST_PASSWORD", Policy: config.Policy{Database: a, Databases: []string{a}, Allow: config.Permissions{Select: true}}, MaxOpen: 2, MaxRows: 500, MaxBytes: 524288, ConnectTimeout: 4 * time.Second, QueryTimeout: 6 * time.Second}
 	both := p
 	both.Databases = []string{a, b}
 	both.Database = b
@@ -104,7 +107,7 @@ func TestLocalMySQL(t *testing.T) {
 	profiles := map[string]config.Profile{"single": p, "both": both, "reader": reader, "ddl": ddl, "modes": modes}
 	pools := map[string]*profilePool{}
 	for name, profile := range profiles {
-		db, err := pool(profile)
+		db, err := newProfilePool(profile)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +123,7 @@ func TestLocalMySQL(t *testing.T) {
 		t.Fatal("wide-account control failed")
 	}
 	t.Log("direct access to second database confirmed")
-	server := newServer(&databaseRuntime{spec: config.Config{Profiles: profiles}, dbs: pools, revision: 1})
+	server := newServer(&databaseRuntime{spec: config.Config{Profiles: profiles}, pools: pools, revision: 1})
 	st, ct := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(ctx, st, nil)
 	if err != nil {
@@ -401,7 +404,7 @@ func TestLocalMySQL(t *testing.T) {
 		p := both
 		p.QueryTimeout = time.Second
 		revision := 1
-		_, err = target.runQuery(ctx, p, statement{SQL: "UPDATE items SET label='pending' WHERE id=1", Revision: &revision})
+		_, err = target.runQuery(ctx, p, executeInput{SQL: "UPDATE items SET label='pending' WHERE id=1", Revision: &revision})
 		if err == nil {
 			t.Fatal("blocked write unexpectedly succeeded")
 		}
@@ -514,16 +517,16 @@ func testLostWriteReply(t *testing.T, cfg *mysql.Config, p config.Profile, admin
 	if err != nil {
 		t.Fatal("invalid test connector")
 	}
-	db := &profilePool{DB: sql.OpenDB(sessionConnector{connector})}
+	db := &profilePool{DB: sql.OpenDB(sessionConnector{Connector: connector, connectTimeout: p.ConnectTimeout})}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	target := queryTarget{pool: db}
-	if _, err := target.runQuery(ctx, p, statement{SQL: "SELECT 1"}); err != nil {
+	if _, err := target.runQuery(ctx, p, executeInput{SQL: "SELECT 1"}); err != nil {
 		t.Fatal(err)
 	}
 	drop.Store(true)
 	revision := 1
-	_, err = target.runQuery(ctx, p, statement{SQL: "INSERT INTO write_log VALUES (1)", Revision: &revision})
+	_, err = target.runQuery(ctx, p, executeInput{SQL: "INSERT INTO write_log VALUES (1)", Revision: &revision})
 	if err == nil || drop.Load() {
 		t.Fatal("write reply was not lost")
 	}
@@ -549,7 +552,7 @@ func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
 	p.MaxOpen = 1
 	rt := newRuntime(config.Config{Profiles: map[string]config.Profile{"local": p}, YAMLPath: path})
 	defer rt.close()
-	db := rt.dbs["local"]
+	db := rt.pools["local"]
 	if db == nil {
 		t.Fatal(rt.unavailable("local"))
 	}
@@ -559,7 +562,7 @@ func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
 	}
 	defer held.Close()
 	old := rt.revision
-	input := statement{Profile: "local", Revision: &old, SQL: "SELECT label FROM items"}
+	input := executeInput{Profile: "local", Revision: &old, SQL: "SELECT label FROM items"}
 	done := make(chan error, 1)
 	go func() {
 		_, err := rt.execute(ctx, input)
@@ -606,7 +609,7 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 	rules := groups + "      - permissions: [select, update]\n        tables: {" + a + ": [policy_items]}\n" +
 		"      - permissions: [insert]\n        tables: {" + a + ": [sink]}\n" +
 		"      - permissions: []\n        tables: {" + b + ": [policy_items]}\n" +
-		"      - permissions: [ddl, insert, delete]\n        tables: {" + a + ": [ct]}\n"
+		"      - permissions: [ddl, insert, delete]\n        tables: {" + a + ": [ct], " + b + ": [fk_child]}\n"
 	write(rules)
 	spec, err := config.LoadYAML(path)
 	if err != nil {
@@ -620,7 +623,7 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 	}
 	t.Log("lower_case_table_names", lower)
 	var original string
-	if err := rt.dbs["local"].QueryRowContext(ctx, "SELECT label FROM "+b+".policy_items").Scan(&original); err != nil {
+	if err := rt.pools["local"].QueryRowContext(ctx, "SELECT label FROM "+b+".policy_items").Scan(&original); err != nil {
 		t.Fatal(databaseError("control", err))
 	} else if original != b {
 		t.Fatal("wide grant not confirmed")
@@ -687,13 +690,34 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 	}
 	// 语法和数据库权限均允许时，确认 MCP 仍拒绝无法定位的写目标。
 	const ambiguous = "UPDATE policy_items i JOIN (SELECT 1 AS n) d ON d.n=i.id SET label='unexpected'"
-	stmt, err := rt.dbs["local"].PrepareContext(ctx, ambiguous)
+	stmt, err := rt.pools["local"].PrepareContext(ctx, ambiguous)
 	if err != nil {
 		t.Fatal(databaseError("prepare control", err))
 	}
 	stmt.Close()
 	exec(ambiguous, "SQL_UNSUPPORTED")
 	exec("SELECT * FROM missing_table", "MYSQL_ERROR")
+	// 同名父表在默认库可读，在子表库禁读。用真实的外键元数据核对 MySQL 的解析结果。
+	child := b + ".fk_child"
+	fk := "FOREIGN KEY (id) REFERENCES policy_items(id)"
+	create := "CREATE TABLE " + child + " (id INT, " + fk + ") ENGINE=InnoDB"
+	if _, err := rt.pools["local"].ExecContext(ctx, create); err != nil {
+		t.Fatal(databaseError("foreign key control", err))
+	}
+	var parent string
+	const parentQuery = "SELECT REFERENCED_TABLE_SCHEMA FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=? AND TABLE_NAME='fk_child' AND REFERENCED_TABLE_NAME='policy_items'"
+	if err := admin.QueryRowContext(ctx, parentQuery, b).Scan(&parent); err != nil || parent != b {
+		t.Fatal("unexpected implicit foreign key database")
+	}
+	exec("DROP TABLE "+child, "")
+	exec(create, "PERMISSION_DENIED")
+	exec("CREATE TABLE "+child+" (id INT) ENGINE=InnoDB", "")
+	exec("ALTER TABLE "+child+" ADD "+fk, "PERMISSION_DENIED")
+	exec("ALTER TABLE "+child+" ADD FOREIGN KEY (id) REFERENCES "+a+".policy_items(id)", "")
+	if err := admin.QueryRowContext(ctx, parentQuery, b).Scan(&parent); err != nil || parent != a {
+		t.Fatal("unexpected explicit foreign key database")
+	}
+	exec("DROP TABLE "+child, "")
 	discover("SHOW TABLES", "sink")
 	discover("SHOW FULL TABLES FROM "+b, "policy_items")
 	discover("SHOW TABLE STATUS FROM "+b, "policy_items")
@@ -711,7 +735,7 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 		"DELETE FROM policy_items", "INSERT INTO sink SELECT * FROM " + b + ".policy_items",
 		"UPDATE " + b + ".policy_items SET label='forbidden'", "SELECT * FROM policy_items a JOIN " + b + ".policy_items b ON a.id=b.id",
 	} {
-		prepared, err := rt.dbs["local"].PrepareContext(ctx, q)
+		prepared, err := rt.pools["local"].PrepareContext(ctx, q)
 		if err != nil {
 			t.Fatalf("MySQL control %s: %v", q, databaseError("prepare control", err))
 		}
@@ -735,7 +759,7 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 	exec("SELECT * FROM "+b+".policy_items", "PERMISSION_DENIED")
 	exec("SELECT * FROM policy_items", "")
 	if lower != 0 {
-		oldPool := rt.dbs["local"]
+		oldPool := rt.pools["local"]
 		write(rules + "      - permissions: []\n        tables: {" + a + ": [POLICY_ITEMS]}\n")
 		msg = callMCP(t, cs, "reload_database", map[string]any{}, true)
 		var d diagnostic
@@ -746,7 +770,7 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 		if issue.Code != "TABLE_NAME_CONFLICT" || issue.Path != "databases.local.tablePermissions[4].tables."+a+"[0]" || issue.Line != 18 || issue.RelatedLine != 10 || issue.Column == 0 || issue.Hint == "" {
 			t.Fatal("incorrect conflict location", issue)
 		}
-		if rt.revision != revision || rt.dbs["local"] != oldPool {
+		if rt.revision != revision || rt.pools["local"] != oldPool {
 			t.Fatal("case conflict replaced the active configuration")
 		}
 		exec("UPDATE PoLiCy_ItEmS AS x SET X.label='after rollback' WHERE X.id=1", "")
@@ -786,7 +810,7 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 		"SELECT (SELECT label FROM policy_items)", "WITH policy_items AS (SELECT 1) SELECT * FROM " + a + ".policy_items",
 		"WITH picked AS (SELECT * FROM policy_items) SELECT * FROM picked", "SHOW CREATE TABLE policy_items",
 	} {
-		prepared, err := rt.dbs["local"].PrepareContext(ctx, q)
+		prepared, err := rt.pools["local"].PrepareContext(ctx, q)
 		if err != nil {
 			t.Fatalf("MySQL control %s: %v", q, databaseError("prepare control", err))
 		}

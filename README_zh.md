@@ -27,7 +27,7 @@
 
 例如你只想让 AI 查询生产实例的 `orders` 库，不允许更新，也不允许读其他库。MCP 在把 SQL 发给 MySQL 之前，检查单条语句直接引用的数据库和所需操作权限。**默认只读**，可按连接单独授权 SELECT、INSERT、UPDATE、DELETE 和 DDL。服务会检查嵌套查询和组合语句涉及的每项权限，无法确认授权就拒绝整条 SQL。
 
-例如，允许 AI 查询商品、更新订单、向审计表追加记录。在支持 [YAML 表权限组](asserts/configuration.zh-CN.md#单库表权限)的服务端，组内权限完整替换指定表的默认权限，未列出的表继续继承默认权限。视图、触发器和外键级联由 MySQL 控制，请使用最小权限账号并了解[授权边界](asserts/configuration.zh-CN.md#写入权限与结构变更)。
+例如，允许 AI 查询商品、更新订单、向审计表追加记录。在支持 [YAML 表权限组](asserts/configuration.zh-CN.md#单库表权限)的服务端，组内权限完整替换指定表的默认权限，未列出的表继续继承默认权限。视图、触发器和外键级联由 MySQL 控制，请使用最小权限账号并了解[授权边界](asserts/configuration.zh-CN.md#授权边界)。
 
 ### 3. 能到代理，却不能直接连数据库或跳板机
 
@@ -47,9 +47,26 @@
 
 希望直接在客户端填写参数，可以使用[只用环境变量的 JSON 或 TOML 示例](asserts/configuration.zh-CN.md#只用环境变量)。需要热重载或表级权限时，按下面的步骤配置 YAML。
 
-### 先准备一份私有 YAML
+需要 Node.js 20+，并启用 npm 可选依赖。使用 MySQL 8.x 和最小权限账号。请妥善保管 YAML 文件，避免将凭据提交到代码仓库。
 
-需要 Node.js 20+，并启用 npm 可选依赖。用 MySQL 8.x 和最小权限账号。将下方内容保存为本机私有文件，例如 `$HOME/.config/mysql-mcp/databases.yaml`，按实际情况填写。不要提交真实凭据。
+### 用 `gen` 交互生成 `mysql.yaml`
+
+在私有目录中使用 `npx` 启动[交互式配置生成器](asserts/configuration.zh-CN.md#gen)。
+
+```sh
+npx -y @acexy/mysql-mcp gen
+```
+
+1. 选择连接数量，逐个输入连接名称和授权库名。多个库名用逗号分隔。
+2. 选择默认权限，按需为指定表设置独立权限。单库只读场景只需输入连接名 `dev` 和库名 `shop_dev`，其余问题按回车即可。
+3. 核对权限预览并确认。生成器会在当前目录创建 `mysql.yaml`，输出文件的绝对路径。已有文件不会被覆盖。
+4. 打开文件，为每个连接补全 `host`、`user` 和 `password`。端口不是 3306 时再填写 `port`。生成过程离线运行，不会询问凭据。
+
+可用 `--output mysql-dev.yaml` 指定文件名。提示语言默认跟随系统，中文地区统一使用简体中文，其他语言使用英文。也可用 `--lang zh` 或 `--lang en` 手动切换。
+
+### 也可以手动创建文件
+
+将下方示例保存为 `mysql.yaml`，按实际情况替换示例值。
 
 ```yaml
 databases:
@@ -62,18 +79,18 @@ databases:
 
 ### 给 Agent 注册一次
 
-以下是 macOS/Linux 命令。选择你的客户端，把路径改成上一步文件的绝对路径。命令只注册 YAML 路径，不把数据库密码写进客户端配置。
+以下命令适用于 macOS/Linux。将示例路径替换为 `gen` 输出的绝对路径或手动创建的文件路径。启动服务时去掉 `gen`。客户端只保存 YAML 路径。
 
 **Codex**
 
 ```sh
-codex mcp add mysql --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/databases.yaml" -- npx -y @acexy/mysql-mcp
+codex mcp add mysql --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/mysql.yaml" -- npx -y @acexy/mysql-mcp
 ```
 
 **Claude Code**（`local`：仅当前项目、当前用户）
 
 ```sh
-claude mcp add --scope local --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/databases.yaml" --transport stdio mysql -- npx -y @acexy/mysql-mcp
+claude mcp add --scope local --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mcp/mysql.yaml" --transport stdio mysql -- npx -y @acexy/mysql-mcp
 ```
 
 **Claude Desktop / 兼容 JSON 的客户端**：展开下方示例，将 `mysql` 条目合并进现有 `mcpServers`。
@@ -91,7 +108,7 @@ claude mcp add --scope local --env "MCP_MYSQL_CONFIG_YAML=$HOME/.config/mysql-mc
         "@acexy/mysql-mcp"
       ],
       "env": {
-        "MCP_MYSQL_CONFIG_YAML": "/absolute/path/databases.yaml"
+        "MCP_MYSQL_CONFIG_YAML": "/absolute/path/mysql.yaml"
       }
     }
   }
@@ -123,6 +140,7 @@ Start with read-only access. Ask for missing connection details, then list autho
 | 配置专题 | 示例场景 |
 | --- | --- |
 | [只用环境变量](asserts/configuration.zh-CN.md#只用环境变量) | 在 JSON 或 TOML 中直接配置只读连接。 |
+| [交互生成配置](asserts/configuration.zh-CN.md#gen) | 用 `gen` 选择授权数据库和权限，生成 YAML 文件。 |
 | [指定 YAML 文件](asserts/configuration.zh-CN.md#yaml) | 在客户端指定私有文件路径，后续按需热重载。 |
 | [整库权限](asserts/configuration.zh-CN.md#整库权限) | 开发库允许更新，生产库只读。 |
 | [单库表权限](asserts/configuration.zh-CN.md#单库表权限) | 为同一个库中的一批表设置例外权限。 |

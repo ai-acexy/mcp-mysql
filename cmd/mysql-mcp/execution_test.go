@@ -60,11 +60,11 @@ func TestExecutionRoundTrips(t *testing.T) {
 	db.DB = sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})
 	defer db.Close()
 	gate := queryTarget{pool: db}
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 10, MaxBytes: 256}
-	stmt := statement{SQL: "SELECT * FROM a JOIN b ON a.id=b.id JOIN c ON b.id=c.id"}
+	p := config.Profile{Policy: config.Policy{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 10, MaxBytes: 256}
+	stmt := executeInput{SQL: "SELECT * FROM a JOIN b ON a.id=b.id JOIN c ON b.id=c.id"}
 	for i := 0; i < 2; i++ {
 		raw, err := gate.runQuery(t.Context(), p, stmt)
-		if err != nil || !json.Valid(raw) || !strings.Contains(string(raw), `["1",null,{"base64":"/w=="}]`) {
+		if err != nil || !json.Valid([]byte(raw)) || !strings.Contains(raw, `["1",null,{"base64":"/w=="}]`) {
 			t.Fatalf("result %s %v", raw, err)
 		}
 		p.MaxBytes = len(raw)
@@ -74,8 +74,8 @@ func TestExecutionRoundTrips(t *testing.T) {
 	}
 	p.MaxBytes--
 	raw, err := gate.runQuery(t.Context(), p, stmt)
-	if err != nil || !json.Valid(raw) || !strings.Contains(string(raw), `"rows":[],"truncated":true`) {
-		t.Fatal("budget", string(raw), err)
+	if err != nil || !json.Valid([]byte(raw)) || !strings.Contains(raw, `"rows":[],"truncated":true`) {
+		t.Fatal("budget", raw, err)
 	}
 	db.health.update(true)
 	s.fail = true
@@ -86,9 +86,9 @@ func TestExecutionRoundTrips(t *testing.T) {
 }
 
 func TestPrecheckBeforeBorrow(t *testing.T) {
-	p := config.Profile{Allow: config.Permissions{Update: true}, QueryTimeout: time.Second}
+	p := config.Profile{Policy: config.Policy{Allow: config.Permissions{Update: true}}, QueryTimeout: time.Second}
 	for stmt, want := range map[string]string{"UPDATE items SET n=1": "REVISION_REQUIRED", "DELETE FROM items": "PERMISSION_DENIED", "SELECT 1": "PERMISSION_DENIED"} {
-		_, err := (queryTarget{}).runQuery(t.Context(), p, statement{SQL: stmt})
+		_, err := (queryTarget{}).runQuery(t.Context(), p, executeInput{SQL: stmt})
 		if err == nil || toolDiagnostic(err).Code != want {
 			t.Fatal(stmt, err)
 		}
@@ -152,10 +152,10 @@ func BenchmarkLargeRowResponse(b *testing.B) {
 			db.DB = sql.OpenDB(largeRowConnector{data: data})
 			defer db.Close()
 			g := queryTarget{pool: db}
-			p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 1, MaxBytes: 512 << 10}
+			p := config.Profile{Policy: config.Policy{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 1, MaxBytes: 512 << 10}
 			b.ReportAllocs()
 			for b.Loop() {
-				result, err := g.execute(b.Context(), p, statement{SQL: "SELECT v FROM t"})
+				result, err := g.execute(b.Context(), p, executeInput{SQL: "SELECT v FROM t"})
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -201,11 +201,11 @@ func TestCreateTableExecution(t *testing.T) {
 	db := sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})
 	defer db.Close()
 	gate := queryTarget{pool: &profilePool{DB: db}}
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{DDL: true}, QueryTimeout: time.Second, MaxBytes: 95}
+	p := config.Profile{Policy: config.Policy{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{DDL: true}}, QueryTimeout: time.Second, MaxBytes: 95}
 	revision := 1
 	const create = "CREATE TABLE d.items(id BIGINT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB AUTO_INCREMENT=100000000"
 	run := func(sql string) error {
-		_, err := gate.runQuery(t.Context(), p, statement{SQL: sql, Revision: &revision})
+		_, err := gate.runQuery(t.Context(), p, executeInput{SQL: sql, Revision: &revision})
 		return err
 	}
 	if err := run(create); err == nil || toolDiagnostic(err).Code != "RESULT_ERROR" {
@@ -236,17 +236,17 @@ func TestMutationResult(t *testing.T) {
 	conn := borrow(t, db)
 	defer conn.Close()
 	s.result.id = -1
-	data, err := mutate(t.Context(), conn, "INSERT INTO t VALUES (1)", nil)
-	if err != nil || !strings.Contains(string(data), `"lastInsertId":"18446744073709551615"`) {
-		t.Fatal(string(data), err)
+	data, err := executeMutation(t.Context(), conn, "INSERT INTO t VALUES (1)", nil)
+	if err != nil || !strings.Contains(data, `"lastInsertId":"18446744073709551615"`) {
+		t.Fatal(data, err)
 	}
 	s.result.idErr = errors.New("unavailable")
-	if data, err = mutate(t.Context(), conn, "INSERT INTO t VALUES (1)", nil); err != nil || string(data) != `{"affectedRows":"1"}` {
-		t.Fatal(string(data), err)
+	if data, err = executeMutation(t.Context(), conn, "INSERT INTO t VALUES (1)", nil); err != nil || data != `{"affectedRows":"1"}` {
+		t.Fatal(data, err)
 	}
 	for code, unknown := range map[uint16]bool{1062: true, 1205: true, 1064: false, 1142: false} {
 		s.err = &mysql.MySQLError{Number: code}
-		_, err := mutate(t.Context(), conn, "INSERT INTO t VALUES (1),(2)", nil)
+		_, err := executeMutation(t.Context(), conn, "INSERT INTO t VALUES (1),(2)", nil)
 		d := toolDiagnostic(err)
 		if d.MySQLCode != code || d.OutcomeUnknown != unknown || unknown && !strings.Contains(d.Hint, "Never retry automatically") {
 			t.Fatal(code, d)
@@ -316,7 +316,7 @@ func (s *retrySession) ExecContext(context.Context, string, []driver.NamedValue)
 }
 
 func TestReadReconnect(t *testing.T) {
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true, Update: true, DDL: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 10, MaxBytes: 256}
+	p := config.Profile{Policy: config.Policy{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true, Update: true, DDL: true}}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 10, MaxBytes: 256}
 	for _, tc := range []struct {
 		stage, sql                   string
 		failure                      error
@@ -345,13 +345,13 @@ func TestReadReconnect(t *testing.T) {
 			defer db.Close()
 			revision := 1
 			gate := queryTarget{pool: &profilePool{DB: db}}
-			raw, err := gate.runQuery(t.Context(), p, statement{SQL: tc.sql, Revision: &revision})
+			raw, err := gate.runQuery(t.Context(), p, executeInput{SQL: tc.sql, Revision: &revision})
 			if c.connects != tc.connections || c.queries != tc.queries || c.writes != tc.writes {
 				t.Fatalf("connects=%d queries=%d writes=%d err=%v", c.connects, c.queries, c.writes, err)
 			}
 			if tc.code == "" {
-				if err != nil || !json.Valid(raw) || strings.Contains(string(raw), "partial") {
-					t.Fatal(string(raw), err)
+				if err != nil || !json.Valid([]byte(raw)) || strings.Contains(raw, "partial") {
+					t.Fatal(raw, err)
 				}
 			} else if d := toolDiagnostic(err); d.Code != tc.code || d.RetryCount != tc.connections-1 || d.OutcomeUnknown != (tc.writes > 0) {
 				t.Fatalf("unexpected diagnostic %+v", d)

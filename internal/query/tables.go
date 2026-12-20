@@ -10,12 +10,12 @@ import (
 func (a *authorization) table(t ast.TableName, need config.Permissions) error {
 	db, name := t.Qualifier.String(), t.Name.String()
 	if db == "" {
-		db = a.profile.Database
+		db = a.policy.Database
 	}
 	if db == "" || name == "" || a.schema(db) != nil {
 		return denied
 	}
-	if checkPermissions(need, a.profile.PermissionsFor(db, name)) != nil {
+	if checkPermissions(need, a.policy.PermissionsFor(db, name)) != nil {
 		return denied
 	}
 	return nil
@@ -39,6 +39,7 @@ func (a *authorization) tableStatement(stmt ast.Statement) error {
 	case *ast.Delete:
 		return a.mutations(n.TableExprs, n.With, n.Targets, config.Permissions{Delete: true})
 	case *ast.CreateTable:
+		a.ddlDatabase = n.Table.Qualifier
 		need := a.need
 		need.Select = false
 		if err := a.table(n.Table, need); err != nil {
@@ -48,6 +49,7 @@ func (a *authorization) tableStatement(stmt ast.Statement) error {
 			return a.table(n.OptLike.LikeTable, config.Permissions{Select: true})
 		}
 	case *ast.AlterTable:
+		a.ddlDatabase = n.Table.Qualifier
 		return a.table(n.Table, a.need)
 	case *ast.TruncateTable:
 		return a.table(n.Table, a.need)
@@ -66,9 +68,9 @@ func (a *authorization) tableStatement(stmt ast.Statement) error {
 				}
 				db := t.Qualifier.String()
 				if db == "" {
-					db = a.profile.Database
+					db = a.policy.Database
 				}
-				ops := a.profile.PermissionsFor(db, t.Name.String())
+				ops := a.policy.PermissionsFor(db, t.Name.String())
 				// 禁止通过改名将数据移入权限不同的名称。
 				if i > 0 && prior != ops {
 					return denied
@@ -82,7 +84,7 @@ func (a *authorization) tableStatement(stmt ast.Statement) error {
 
 // 仅在服务器忽略大小写时折叠 ASCII 引用。限定库名始终单独精确匹配。
 func (a *authorization) referenceName(name string) string {
-	if a.profile.FoldTableNames {
+	if a.policy.FoldTableNames {
 		if folded := systemName(name); folded != "" {
 			return folded
 		}
@@ -150,7 +152,7 @@ func (a *authorization) mutations(from []ast.TableExpr, with *ast.With, targets 
 		}
 		db := t.Qualifier.String()
 		if db == "" {
-			db = a.profile.Database
+			db = a.policy.Database
 		}
 		if !target.Qualifier.IsEmpty() && target.Qualifier.String() != db {
 			return denied
@@ -245,7 +247,12 @@ func (a *authorization) tableNode(node ast.SQLNode) (bool, error) {
 			return false, a.table(t, read)
 		}
 	case *ast.ReferenceDefinition:
-		return false, a.table(n.ReferencedTable, read)
+		// 外键未限定父表库名时继承子表所在库，不能改变其他查询来源的默认库。
+		parent := n.ReferencedTable
+		if parent.Qualifier.IsEmpty() {
+			parent.Qualifier = a.ddlDatabase
+		}
+		return false, a.table(parent, read)
 	}
 	return false, nil
 }

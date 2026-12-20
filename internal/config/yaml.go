@@ -43,6 +43,15 @@ func LoadYAML(path string) (Config, error) {
 	if err != nil {
 		return Config{}, yamlFailure("CONFIG_FILE_UNREADABLE", "Cannot read YAML configuration.", "Check read access.", 0)
 	}
+	cfg, err := ParseYAML(data)
+	if err == nil {
+		cfg.YAMLPath = path
+	}
+	return cfg, err
+}
+
+// ParseYAML 供文件加载和生成器共用，不读取进程环境或连接数据库。
+func ParseYAML(data []byte) (Config, error) {
 	if len(data) > 1<<20 {
 		return Config{}, yamlFailure("CONFIG_FILE_TOO_LARGE", "Configuration exceeds 1 MiB.", "Reduce the YAML file size.", 0)
 	}
@@ -74,7 +83,6 @@ func LoadYAML(path string) (Config, error) {
 		}
 		return Config{}, yamlFailure("INVALID_FIELD_VALUE", "Configuration validation failed.", err.Error(), 0)
 	}
-	cfg.YAMLPath = path
 	cfg.foldConflicts = s.foldConflicts
 	for name, p := range cfg.Profiles {
 		p.password = values[p.PasswordEnv]
@@ -124,7 +132,7 @@ func (s *yamlSettings) group(l location, group, base string) {
 		}
 		switch {
 		case group == "databases":
-			if !alias.MatchString(k) || k == "http" || len(names) >= 32 {
+			if !ValidProfileAlias(k) || len(names) >= 32 {
 				s.add(l.child(key, ""), "INVALID_FIELD_VALUE", "Invalid profile alias or too many profiles.", "Use up to 32 unique lowercase aliases, excluding http.", 0)
 				continue
 			}
@@ -133,6 +141,12 @@ func (s *yamlSettings) group(l location, group, base string) {
 			s.group(field, "profile", prefix+strings.ToUpper(k)+"_")
 		case group == "root" && (k == "databases" || k == "http"),
 			group == "profile" && (k == "limits" || k == "proxy" || k == "ssh" || k == "tls" && v.Kind == yaml.MappingNode):
+			// 组合配置缺少子字段时，仍可定位到所属映射。
+			if k == "ssh" || k == "proxy" {
+				for _, suffix := range yamlFields[k] {
+					s.fields[base+suffix] = field
+				}
+			}
 			s.group(field, k, base)
 		case group == "profile" && k == "permissions":
 			ops := s.permissions(field).Names()
@@ -182,7 +196,7 @@ func (s *yamlSettings) group(l location, group, base string) {
 			}
 		}
 		dbs, err := list(s.values[base+"DATABASE"])
-		if seen["database"] != 0 && (err != nil || slices.ContainsFunc(dbs, func(db string) bool { return !validDatabase(db) })) {
+		if seen["database"] != 0 && (err != nil || slices.ContainsFunc(dbs, func(db string) bool { return !ValidDatabase(db) })) {
 			s.add(s.fields[base+"DATABASE"], "INVALID_FIELD_VALUE", "Invalid database list.", "Use distinct, non-system database names without wildcards.", 0)
 		} else if groups.node != nil && len(dbs) > 0 {
 			var conflicts ValidationError

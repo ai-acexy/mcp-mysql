@@ -47,7 +47,7 @@ func metadataSource(stmt ast.Statement) *metadataQuery {
 	return m
 }
 
-func (m *metadataQuery) validate(p config.Profile, params []string) error {
+func (m *metadataQuery) validate(p config.Policy, params []string) error {
 	var columns []string
 	switch systemName(m.table.Name.String()) {
 	case "SCHEMATA":
@@ -80,7 +80,7 @@ func scopeColumn(e ast.Expr, col string) bool {
 	return ok && systemName(c.Name.String()) == col
 }
 
-func (m *metadataQuery) allowed(e ast.Expr, p config.Profile, params []string) bool {
+func (m *metadataQuery) allowed(e ast.Expr, p config.Policy, params []string) bool {
 	var value string
 	switch x := e.(type) {
 	case *ast.Argument:
@@ -108,7 +108,7 @@ func (m *metadataQuery) allowed(e ast.Expr, p config.Profile, params []string) b
 }
 
 // One side of AND can establish scope. Every branch of OR must establish it independently.
-func (m *metadataQuery) bounded(e ast.Expr, col string, p config.Profile, params []string) bool {
+func (m *metadataQuery) bounded(e ast.Expr, col string, p config.Policy, params []string) bool {
 	switch x := e.(type) {
 	case *ast.AndExpr:
 		return m.bounded(x.Left, col, p, params) || m.bounded(x.Right, col, p, params)

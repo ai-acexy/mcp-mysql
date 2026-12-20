@@ -44,7 +44,7 @@ func TestToolAdmission(t *testing.T) {
 
 func TestPoolWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		pool := &profilePool{DB: sql.OpenDB(sessionConnector{&idleTestConnector{}})}
+		pool := &profilePool{DB: sql.OpenDB(sessionConnector{Connector: &idleTestConnector{}})}
 		defer pool.Close()
 		pool.SetMaxOpenConns(1)
 		held := borrow(t, pool.DB)
@@ -97,11 +97,11 @@ func TestReloadDuringSessionInit(t *testing.T) {
 	defer expire()
 	s := &reloadSession{expire: expire}
 	pool := &profilePool{}
-	pool.DB = sql.OpenDB(sessionConnector{countingConnector{session: s}})
+	pool.DB = sql.OpenDB(sessionConnector{Connector: countingConnector{session: s}})
 	defer pool.Close()
 	g := queryTarget{pool: pool, active: active}
-	p := config.Profile{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 1, MaxBytes: 256}
-	_, err := g.runQuery(t.Context(), p, statement{SQL: "SELECT 1"})
+	p := config.Profile{Policy: config.Policy{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}}, QueryTimeout: time.Second, MaxOpen: 1, MaxRows: 1, MaxBytes: 256}
+	_, err := g.runQuery(t.Context(), p, executeInput{SQL: "SELECT 1"})
 	if err != configurationChanged || len(s.calls) != 1 || pool.Stats().InUse != 0 {
 		t.Fatal("stale query sent or capacity leaked", err, s.calls)
 	}

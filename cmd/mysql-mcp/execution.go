@@ -3,18 +3,14 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"unicode/utf8"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
 	"github.com/ai-acexy/mcp-mysql/internal/query"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type statement struct {
+type executeInput struct {
 	Profile  string   `json:"profile" jsonschema:"Exact profiles[].name of the requested available environment. Never substitute a database name or another profile."`
 	Revision *int     `json:"revision,omitempty" jsonschema:"Required for writes and DDL. Use the revision from the latest list or reload."`
 	SQL      string   `json:"sql" jsonschema:"One authorized MySQL statement"`
@@ -26,33 +22,33 @@ type queryTarget struct {
 	active context.Context
 }
 
-func (g queryTarget) check(ctx context.Context) error {
-	if g.active != nil && g.active.Err() != nil {
+func (t queryTarget) check(ctx context.Context) error {
+	if t.active != nil && t.active.Err() != nil {
 		return configurationChanged
 	}
 	return ctx.Err()
 }
 
 // Bind only the pool wait to the current configuration so a reload leaves running SQL alone.
-func (g queryTarget) borrow(ctx context.Context) (*sql.Conn, error) {
-	if err := g.check(ctx); err != nil {
+func (t queryTarget) borrow(ctx context.Context) (*sql.Conn, error) {
+	if err := t.check(ctx); err != nil {
 		return nil, err
 	}
 	wait, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if g.active != nil {
-		stop := context.AfterFunc(g.active, cancel)
+	if t.active != nil {
+		stop := context.AfterFunc(t.active, cancel)
 		defer stop()
 	}
-	conn, err := g.pool.Conn(wait)
-	if g.active != nil && g.active.Err() != nil {
+	conn, err := t.pool.Conn(wait)
+	if t.active != nil && t.active.Err() != nil {
 		if conn != nil {
 			conn.Close()
 		}
 		return nil, configurationChanged
 	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && g.pool.busy() {
+		if errors.Is(err, context.DeadlineExceeded) && t.pool.busy() {
 			return nil, poolBusy
 		}
 		return nil, databaseError("connection", err)
@@ -60,12 +56,12 @@ func (g queryTarget) borrow(ctx context.Context) (*sql.Conn, error) {
 	return conn, nil
 }
 
-func (g queryTarget) execute(ctx context.Context, p config.Profile, input statement) (*mcp.CallToolResult, error) {
-	data, err := g.runQuery(ctx, p, input)
+func (t queryTarget) execute(ctx context.Context, p config.Profile, input executeInput) (*mcp.CallToolResult, error) {
+	data, err := t.runQuery(ctx, p, input)
 	if err == nil {
-		g.pool.health.update(true)
+		t.pool.health.update(true)
 	} else if connectionFailure(err) {
-		g.pool.health.update(false)
+		t.pool.health.update(false)
 	}
 	if err != nil {
 		return nil, err
@@ -73,78 +69,27 @@ func (g queryTarget) execute(ctx context.Context, p config.Profile, input statem
 	if len(data) > p.MaxBytes {
 		return nil, resultError("Response exceeds budget.")
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: data}}}, nil
 }
 
-// Consume the driver buffer in Scan before database/sql copies a large field.
-// The byte slice is valid only during this callback.
-type resultCell struct {
-	value     *any
-	remaining *int
-}
-
-func (c resultCell) Scan(src any) error {
-	if *c.remaining < 0 {
-		return nil
-	}
-	switch x := src.(type) {
-	case []byte:
-		*c.remaining -= len(x) + 2
-		if *c.remaining < 0 {
-			return nil
-		}
-		if utf8.Valid(x) {
-			// Account for JSON escaping before copying or encoding a large field.
-			for i, b := range x {
-				switch b {
-				case '"', '\\', '\b', '\f', '\n', '\r', '\t':
-					*c.remaining--
-				case '<', '>', '&':
-					*c.remaining -= 5
-				default:
-					if b < 0x20 {
-						*c.remaining -= 5
-					} else if b == 0xe2 && i+2 < len(x) && x[i+1] == 0x80 && (x[i+2] == 0xa8 || x[i+2] == 0xa9) {
-						*c.remaining -= 3
-					}
-				}
-				if *c.remaining < 0 {
-					return nil
-				}
-			}
-			*c.value = string(x)
-		} else {
-			*c.remaining -= base64.StdEncoding.EncodedLen(len(x)) + 11 - len(x)
-			if *c.remaining >= 0 {
-				*c.value = map[string]string{"base64": base64.StdEncoding.EncodeToString(x)}
-			}
-		}
-	case int64, uint64:
-		*c.value = fmt.Sprint(x)
-	default:
-		*c.value = src
-	}
-	return nil
-}
-
-func (g queryTarget) runQuery(ctx context.Context, p config.Profile, input statement) ([]byte, error) {
+func (t queryTarget) runQuery(ctx context.Context, p config.Profile, input executeInput) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, p.QueryTimeout)
 	defer cancel()
 
 	if len(input.Params) > 128 {
-		return nil, problem("SQL", "INVALID_PARAMS", "Too many parameters.", "Supply at most 128 parameters.")
+		return "", problem("SQL", "INVALID_PARAMS", "Too many parameters.", "Supply at most 128 parameters.")
 	}
 	values := make([]any, len(input.Params))
-	for i, p := range input.Params {
-		if len(p) > 64<<10 {
-			return nil, problem("SQL", "INVALID_PARAMS", "Parameter exceeds 64 KiB.", "Reduce the parameter size.")
+	for i, param := range input.Params {
+		if len(param) > 64<<10 {
+			return "", problem("SQL", "INVALID_PARAMS", "Parameter exceeds 64 KiB.", "Reduce the parameter size.")
 		}
-		values[i] = p
+		values[i] = param
 	}
-	if err := query.CheckRequest(input.SQL, p, input.Revision != nil); err != nil {
-		return nil, err
+	if err := query.CheckRequest(input.SQL, p.Policy, input.Revision != nil); err != nil {
+		return "", err
 	}
-	result, err := g.runQueryOnce(ctx, p, input, values, false)
+	result, err := t.runQueryOnce(ctx, p, input, values, false)
 	var d *diagnostic
 	if err == nil || ctx.Err() != nil || !errors.As(err, &d) || d.OutcomeUnknown || !d.transientConnection() {
 		return result, err
@@ -152,30 +97,30 @@ func (g queryTarget) runQuery(ctx context.Context, p config.Profile, input state
 	// A failed connection has no session mode. Retry only reads authorized under the default mode.
 	// Recheck the new session's actual mode and never replay a write.
 	if d.connectFailed {
-		plan, checkErr := query.Authorize(input.SQL, "", p, input.Params...)
-		if checkErr != nil || plan.Write || plan.DDL || ctx.Err() != nil {
-			return nil, err
+		plan, checkErr := query.Authorize(input.SQL, "", p.Policy, input.Params...)
+		if checkErr != nil || plan != query.Read || ctx.Err() != nil {
+			return "", err
 		}
 	}
-	result, err = g.runQueryOnce(ctx, p, input, values, true)
+	result, err = t.runQueryOnce(ctx, p, input, values, true)
 	if err != nil {
 		// Copy shared diagnostics such as pool-busy errors before updating them.
 		failure := *toolDiagnostic(err)
 		failure.RetryCount = 1
-		return nil, &failure
+		return "", &failure
 	}
 	return result, nil
 }
 
-func (g queryTarget) runQueryOnce(ctx context.Context, p config.Profile, input statement, values []any, retry bool) ([]byte, error) {
-	conn, err := g.borrow(ctx)
+func (t queryTarget) runQueryOnce(ctx context.Context, p config.Profile, input executeInput, values []any, retry bool) (string, error) {
+	conn, err := t.borrow(ctx)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer conn.Close()
 	var wire *wireHandle
 	if err := conn.Raw(func(c any) error { wire = c.(*sessionConn).wire; return nil }); err != nil {
-		return nil, err
+		return "", err
 	}
 	// Keep cancellation active while the driver closes rows, drains results or closes SSH channels.
 	done := make(chan struct{})
@@ -186,117 +131,34 @@ func (g queryTarget) runQueryOnce(ctx context.Context, p config.Profile, input s
 			discard(conn)
 		}
 	}()
-	mode, err := sessionMode(ctx, conn, &p)
+	mode, err := sessionMode(ctx, conn, &p.Policy)
 	if err != nil {
 		discard(conn)
-		return nil, err
+		return "", err
 	}
-	plan, err := query.Authorize(input.SQL, mode, p, input.Params...)
+	plan, err := query.Authorize(input.SQL, mode, p.Policy, input.Params...)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	// Every attempt must pass the final revision check after authorization before executing.
-	if err := g.check(ctx); err != nil {
-		return nil, err
+	if err := t.check(ctx); err != nil {
+		return "", err
 	}
-	if plan.Write || plan.DDL {
+	switch plan {
+	case query.Read:
+		return readQuery(ctx, conn, wire, p, input.SQL, values)
+	case query.Write, query.DDL:
 		if retry {
-			return nil, problem("POLICY", "PERMISSION_DENIED", "Only reads can be retried.", "Check the target session mode.")
+			return "", problem("POLICY", "PERMISSION_DENIED", "Only reads can be retried.", "Check the target session mode.")
 		}
 		if input.Revision == nil {
-			return nil, query.RevisionRequired
+			return "", query.RevisionRequired
 		}
 		if p.MaxBytes < 96 {
-			return nil, resultError("Write result budget too small.")
+			return "", resultError("Write result budget too small.")
 		}
-		return mutate(ctx, conn, input.SQL, values)
+		return executeMutation(ctx, conn, input.SQL, values)
+	default:
+		return "", problem("SQL", "SQL_UNSUPPORTED", "Unknown execution plan.", "Stop and report the unsupported statement.")
 	}
-	return readQuery(ctx, conn, wire, p, input.SQL, values)
-}
-
-func readQuery(ctx context.Context, conn *sql.Conn, wire *wireHandle, p config.Profile, statement string, values []any) ([]byte, error) {
-	queryCtx, stop := context.WithCancel(ctx)
-	defer stop()
-	rows, err := conn.QueryContext(queryCtx, statement, values...)
-	if err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		d := databaseError("query", err)
-		if d.transientConnection() {
-			discard(conn)
-		}
-		return nil, d
-	}
-	complete := false
-	defer func() {
-		if !complete {
-			wire.abort()
-			stop()
-		}
-		rows.Close()
-		if !complete {
-			discard(conn)
-		}
-	}()
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil, databaseError("result metadata", err)
-	}
-
-	header, err := json.Marshal(columns)
-	const prefix = `{"columns":`
-	const middle = `,"rows":[`
-	const tail = `],"truncated":false}`
-	if err != nil || len(header)+len(prefix)+len(middle)+len(tail) > p.MaxBytes {
-		return nil, resultError("Column metadata exceeds the result budget.")
-	}
-	buf := append([]byte(prefix), header...)
-	buf = append(buf, middle...)
-	truncated := func() ([]byte, error) {
-		return append(buf, `],"truncated":true}`...), nil
-	}
-	data := make([]any, len(columns))
-	ptr := make([]any, len(columns))
-	var budget int
-	for i := range data {
-		ptr[i] = resultCell{&data[i], &budget}
-	}
-	count := 0
-	for rows.Next() {
-		if count >= p.MaxRows {
-			return truncated()
-		}
-		remaining := p.MaxBytes - len(buf) - len(tail)
-		if count > 0 {
-			remaining--
-		}
-		budget = remaining - 1 - len(columns)
-		if err := rows.Scan(ptr...); err != nil {
-			return nil, databaseError("scan row", err)
-		}
-		if budget < 0 {
-			return truncated()
-		}
-		b, err := json.Marshal(data)
-		if err != nil {
-			return nil, resultError("Cannot encode the result row.")
-		}
-		if len(b) > remaining {
-			return truncated()
-		}
-		if count > 0 {
-			buf = append(buf, ',')
-		}
-		buf = append(buf, b...)
-		count++
-	}
-	if err := rows.Err(); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return nil, databaseError("read result", err)
-	}
-	complete = true
-	return append(buf, tail...), nil
 }
