@@ -171,6 +171,10 @@ Call `list_database_profiles` to discover permissions and pass a profile to
 `sql_execute`. [YAML mode](asserts/configuration.md#yaml) also provides `reload_database`. A successful reload returns
 the complete authorized `profiles` list and `revision` for immediate use.
 
+To reconnect just `dev`, call `reload_database` with `{"profile":"dev","revision":1}` using the current revision.
+This keeps the active configuration and revision. The assistant can try once if a temporary network failure blocks a task.
+Use `{}` only when you want to apply YAML edits to all profiles.
+
 ```json
 {
   "profile": "dev",
@@ -183,7 +187,7 @@ Use the actual `revision` from the latest response in place of `1`. Use the retu
 required for writes and DDL and optional for reads. Each process starts with a random revision. Omit `params` for static
 SQL. For dynamic or untrusted values, use unquoted `?` placeholders and pass the values as strings in `params` in SQL
 order. Reuse the latest list and revision across queries and known profiles. Connection status is cached for 30 seconds.
-Reload always probes again. If a reload response is lost, list profiles again to confirm the active revision.
+A full reload checks all profiles in parallel with a shared five-second probe budget. If the response is lost, list profiles once to confirm the active revision.
 
 Check each profile’s `available` flag and optional `error` object (`layer`, `code`, `message`, `hint`). If `status` is
 `unknown`, `available: false` means the check was inconclusive. Check again later. A failed connection leaves the other profiles usable.

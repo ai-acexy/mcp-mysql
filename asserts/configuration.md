@@ -22,7 +22,7 @@
 
 - For `npx`, use Node.js 20+ with npm optional dependencies enabled. Run `npx -y @acexy/mysql-mcp --version` to check the package launcher. Use a MySQL 8.x account with the minimum grants needed.
 - A **profile** is a named connection. In `databases.dev`, `dev` is the alias you pass to `sql_execute`. The `database` field names the MySQL databases that connection can access.
-- Configure 1–32 aliases matching `^[a-z][a-z0-9_]{0,47}$`. Avoid the reserved name `http` and conflicting aliases such as `dev` and `dev_ssh`. Each profile has its own account, route, limits and permissions.
+- Configure 1–32 aliases matching `^[a-z][a-z0-9_]{0,47}$`. Avoid the reserved name `http` and pairs such as `dev` with `dev_ssh`, `dev_proxy` or `dev_default`. Each profile has its own account, route, limits and permissions.
 - Defaults are stdio, port 3306, SELECT only and the first listed database. MySQL TLS defaults to off on every route. Enable verified TLS for remote hosts with `tls: true` or the profile’s `TLS_ENABLED` flag.
 - Replace example values privately. Keep credentials out of chat, command arguments, profile descriptions and version control.
 
@@ -300,7 +300,12 @@ If a profile grants `select` anywhere, `SELECT 1` and `SELECT DATABASE()` work e
 | --- | --- | --- |
 | `list_database_profiles` | `{}` | Check status on first use, after a connection error, after `CONFIGURATION_CHANGED` or when the user requests status. |
 | `sql_execute` | Required `profile` and `sql`, plus `revision` for writes and DDL. Optional `params`. | Check the target and permissions, then execute one statement. Use the exact `profiles[].name` and top-level `revision` from the latest successful list or reload. |
-| `reload_database` | `{}`, YAML only | On request, reload YAML to add, remove or update profiles and rebuild connections as needed. The caller cannot supply a path, credentials or permissions. |
+| `reload_database` | `profile` and `revision`, YAML only | Reconnect one authorized profile using its active settings. |
+| `reload_database` | `{}`, YAML only | Apply edits to the configured YAML file on explicit request. Never pass a path, credentials or permissions. |
+
+To reconnect `dev`, send `{"profile":"dev","revision":1}` using the latest revision. Supply both fields together. A stale revision returns `CONFIGURATION_CHANGED`. The server opens a fresh pool and pings it within the profile’s `connectTimeout`. Failure keeps the existing pool. Success returns `reconnected: "dev"` and the same revision. Pending YAML edits stay unapplied. Other profiles use cached status or `unknown` when the cache has expired. Check the target directly because `connectionVerified` covers the whole list.
+
+The assistant can reconnect on request or once per temporary outage that blocks progress. Stop and report if it fails. Do not poll, fall back to `{}` or automatically replay a write or DDL with an uncertain outcome. SQL errors, query timeouts, authentication failures and a busy pool do not warrant automatic reconnection.
 
 ### Verify the active permissions
 
@@ -320,7 +325,7 @@ Edit the same file and ask the assistant to call `reload_database` with `{}`. Re
 | `RESTART_REQUIRED` | Restart after changes to transport or HTTP settings. |
 | Timeout or lost response | Call `list_database_profiles` to confirm the active revision before continuing. |
 
-A process starts with a random positive `revision`. Every successful reload advances it, even when nothing changed. Waiting calls on the old revision stop. The server checks the revision again before execution and each read retry. Statements past that check may finish under the old permissions. Old pools close in the background.
+A process starts with a random positive `revision`. Every successful full YAML reload advances it, even when nothing changed. Waiting calls on the old revision stop. The server checks the revision again before execution and each read retry. Statements past that check may finish under the old permissions. Old pools close in the background.
 
 <details>
 <summary>Example reload response after applying the single-database rules to dev</summary>
@@ -395,7 +400,7 @@ The path uses zero-based list indices. Line and column numbers start at one. Che
 
 - Tool registration does not require database connectivity. Reuse the latest list and revision across statements and known profiles. Syntax errors and permission denials do not require another list call.
 - Successful and failed probes are cached per pool for 30 seconds. Concurrent lists share a pending probe. SQL success refreshes status and connection failures invalidate it. A reload forces a new probe. When a table name check is needed, its failure is cached with the probe result so a successful ping cannot hide it.
-- Ordinary lists probe visible profiles in parallel with a shared three-second deadline. Each probe uses `connectTimeout` for a new connection or three seconds for an idle one. Reload uses the individual deadlines.
+- Ordinary lists probe visible profiles in parallel with a shared three-second deadline. Each probe uses `connectTimeout` for a new connection or three seconds for an idle one. A full YAML reload forces probes with a shared five-second deadline. Individual timeouts still apply. The budget covers probes only.
 - `status: "unknown"` means the check was inconclusive. A shared deadline timeout returns `PROBE_TIMEOUT` without caching the timeout. Check again later. Correct pool setup errors before reloading or restarting.
 
 ## Multiple connections and databases
@@ -689,7 +694,7 @@ The tool returns the following JSON as text. Check `truncated` before treating a
 
 The server accepts up to 16 SQL calls, including calls waiting for a connection, and eight other tool calls. Their raw arguments share a 64 MiB budget. Each pool queues callers up to the query deadline when all its connections are busy. The result limit applies to each response. Concurrent large results can increase memory use. HTTP POST bodies are limited to 10 MiB. Disconnecting cancels the tool context. A write may still take effect.
 
-Use `LIMIT` for exploratory reads. Truncation closes the physical connection so the client can stop reading remaining rows. The byte budget applies to result JSON. The driver may still read a full row. HTTP writes and flushes each receive a fresh 15-second deadline.
+Use `LIMIT` for exploratory reads. Truncation closes the physical connection so the client can stop reading remaining rows. The byte budget applies to result JSON. The server also limits the escaped query text to 16 MiB minus 4 KiB reserved for framing. The first row that would exceed either limit is omitted and `truncated` is true. Clients may impose smaller limits. The driver may still read a full row. HTTP writes and flushes each receive a fresh 15-second deadline.
 
 ## Troubleshooting
 
@@ -700,11 +705,11 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | Symptom | Check |
 | --- | --- |
 | `REVISION_REQUIRED` | Supply the top-level revision from the latest profile list or reload for writes and DDL. |
-| `PROBE_TIMEOUT` | The shared three-second list deadline expired. Check the profile again later. |
+| `PROBE_TIMEOUT` | The shared probe budget expired (three seconds for a list, five for a full reload). Status is unknown. Check the active revision before assuming a reload failed. |
 | `TABLE_NAME_CONFLICT` | Check for names that differ only by case or non-ASCII names on a case-insensitive server. |
 | `SQL_UNSUPPORTED` | Check the reported syntax, session SQL mode or unsupported statement option in `hint`. |
 | `RESULT_ERROR` | Check the result budget and the number of columns. Writes and DDL require at least 96 bytes before execution. |
-| `POOL_BUSY` / `HEALTH_CHANGED` | All connections are in use or health changed during the probe. Health is unknown. The probe returns available=false with an error and does not cache a failure. Check again later. |
+| `POOL_BUSY` / `HEALTH_CHANGED` | All connections are in use or health changed during the probe. Health is unknown. The probe returns available=false with an error and does not cache a failure. A targeted reconnect stops if the pool is busy. |
 | `PROXY` | Check proxy reachability, authentication, HTTPS certificates or CONNECT policy. |
 | `SSH` | Use the code to check jump host access, host keys, private keys, authentication or forwarding permissions. |
 | `MYSQL` | Check the MySQL listener, authentication, TLS, database name and account grants. |
@@ -716,7 +721,7 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | HTTP 429 | Up to 32 authenticated requests can run concurrently. Respect Retry-After. |
 | `CONFIGURATION_CHANGED` | List profiles again and confirm the target. Never automatically retry a write with an unknown outcome. |
 | `PERMISSION_DENIED` | Stop. Check the MCP profile, database scope and allowed operations. |
-| `RELOAD_BUSY` | A reload is running or two batches of old pools are still draining. Wait before requesting another reload. |
+| `RELOAD_BUSY` | A reconnect or reload is running, or two batches of old pools are draining. Report the busy state and stop. |
 | `RELOAD_FAILED` | Check the [configuration issues](#fix-a-rejected-reload). Failed validation leaves the previous configuration active. |
 | `RESTART_REQUIRED` | Restart the server after changing transport or HTTP settings. |
 | MySQL 1045 / 3159 | Check authentication and allowed hosts for 1045. Check secure transport requirements for 3159. |
@@ -790,7 +795,7 @@ Environment flags are independent. A YAML list replaces the defaults. To keep re
 | `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | Includes waiting for a connection and reading results. Maximum 30m. |
 | `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | Maximum open connections per pool. Maximum 128. |
 | `MAX_ROWS` | `limits.maxRows` | `500` | Maximum returned rows. Maximum 100000. |
-| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. Maximum 33554432 (32 MiB). Writes and DDL require at least 96 bytes. |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | Result JSON byte budget excluding the MCP envelope. Maximum setting 33554432 (32 MiB). The separate transport limit may truncate results earlier. Writes and DDL require at least 96 bytes. |
 
 Idle connections receive no periodic MySQL pings. The pool keeps up to two idle connections per profile, with a two-minute idle limit and a 15-minute lifetime. If a proxy or jump host closes an idle connection, the next request may need to reconnect. Only eligible reads can be retried once.
 

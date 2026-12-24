@@ -43,6 +43,14 @@ func ValidProfileAlias(name string) bool {
 	return name != "http" && alias.MatchString(name)
 }
 
+// 展平后的 DEFAULT_DATABASE、SSH_HOST 和 PROXY_HOST 等键可能属于两个别名。
+func ProfileAliasesConflict(a, b string) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return a == b || b == a+"_default" || b == a+"_ssh" || b == a+"_proxy"
+}
+
 func ValidDatabase(s string) bool {
 	switch strings.ToLower(s) {
 	case "mysql", "information_schema", "performance_schema", "sys":
@@ -229,6 +237,11 @@ func parseSettings(values map[string]string, rules map[string]TablePermissions) 
 	for _, name := range names {
 		if !ValidProfileAlias(name) {
 			return Config{}, errors.New("invalid profile alias")
+		}
+		for existing := range cfg.Profiles {
+			if ProfileAliasesConflict(name, existing) {
+				return Config{}, errors.New("conflicting profile aliases")
+			}
 		}
 		p := r.profile(name)
 		p.TablePermissions = rules[name]

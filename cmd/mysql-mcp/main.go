@@ -74,13 +74,17 @@ func newProfilePool(p config.Profile) (*profilePool, error) {
 	if err != nil {
 		return nil, err
 	}
-	db := &profilePool{}
-	db.DB = sql.OpenDB(sessionConnector{Connector: conn, connectTimeout: p.ConnectTimeout})
-	db.SetMaxOpenConns(p.MaxOpen)
-	db.SetMaxIdleConns(min(2, p.MaxOpen))
+	return openProfilePool(sessionConnector{Connector: conn, connectTimeout: p.ConnectTimeout}, p.MaxOpen), nil
+}
+
+// 重连复用当前配置已构建好的连接器，避免重新读取磁盘上的配置、证书或密钥。
+func openProfilePool(connector sessionConnector, maxOpen int) *profilePool {
+	db := &profilePool{DB: sql.OpenDB(connector), connector: connector}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(min(2, maxOpen))
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	db.SetConnMaxLifetime(15 * time.Minute)
-	return db, nil
+	return db
 }
 
 func main() {

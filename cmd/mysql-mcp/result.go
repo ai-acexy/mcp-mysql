@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Consume the driver buffer in Scan before database/sql copies a large field.
@@ -65,6 +68,41 @@ func (c resultCell) Scan(src any) error {
 	return nil
 }
 
+// 为 JSON-RPC 外层、请求 ID 和 SSE 字段预留空间。内层 JSON 已转义控制字符和 HTML。
+const maxEncodedText = min(mcp.DefaultMaxLineLength, mcp.DefaultMaxEventSize) - (4 << 10)
+
+func textSize(data []byte) int {
+	return len(data) + bytes.Count(data, []byte{'"'}) + bytes.Count(data, []byte{'\\'})
+}
+
+// 直接接收 Encoder 的输出，避免 Marshal 为每行再复制一份 JSON。
+type rowWriter struct {
+	buf       *strings.Builder
+	remaining int
+	wireLeft  int
+	checkWire bool
+	comma     bool
+}
+
+func (w *rowWriter) Write(data []byte) (int, error) {
+	row := bytes.TrimSuffix(data, []byte{'\n'})
+	w.remaining -= len(row)
+	if w.checkWire {
+		w.wireLeft -= textSize(row)
+	}
+	if w.remaining < 0 || w.wireLeft < 0 {
+		return 0, errRowTooLarge
+	}
+	if w.comma {
+		w.buf.WriteByte(',')
+		w.comma = false
+	}
+	w.buf.Write(row)
+	return len(data), nil
+}
+
+var errRowTooLarge = errors.New("row exceeds result budget")
+
 func readQuery(ctx context.Context, conn *sql.Conn, wire *wireHandle, p config.Profile, statement string, values []any) (string, error) {
 	queryCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -99,6 +137,14 @@ func readQuery(ctx context.Context, conn *sql.Conn, wire *wireHandle, p config.P
 	const prefix = `{"columns":`
 	const middle = `,"rows":[`
 	const tail = `],"truncated":false}`
+	writer := rowWriter{checkWire: p.MaxBytes > maxEncodedText/2, wireLeft: maxEncodedText}
+	// 小结果即使每个字节都需要二次转义也不会超限。
+	if writer.checkWire {
+		writer.wireLeft = maxEncodedText - textSize([]byte(prefix+middle+tail)) - textSize(header)
+		if writer.wireLeft < 0 {
+			return "", resultError("Column metadata exceeds the transport budget.")
+		}
+	}
 	if err != nil || len(header)+len(prefix)+len(middle)+len(tail) > p.MaxBytes {
 		return "", resultError("Column metadata exceeds the result budget.")
 	}
@@ -118,33 +164,36 @@ func readQuery(ctx context.Context, conn *sql.Conn, wire *wireHandle, p config.P
 	for i := range data {
 		ptr[i] = resultCell{&data[i], &budget}
 	}
+	writer.buf = &buf
+	encoder := json.NewEncoder(&writer)
 	count := 0
 	for rows.Next() {
 		if count >= p.MaxRows {
 			return truncated()
 		}
-		remaining := p.MaxBytes - buf.Len() - len(tail)
-		if count > 0 {
-			remaining--
+		writer.remaining = p.MaxBytes - buf.Len() - len(tail)
+		writer.comma = count > 0
+		if writer.comma {
+			writer.remaining--
+			writer.wireLeft--
 		}
-		budget = remaining - 1 - len(columns)
+		budget = min(writer.remaining, writer.wireLeft) - 1 - len(columns)
 		if err := rows.Scan(ptr...); err != nil {
 			return "", databaseError("scan row", err)
 		}
 		if budget < 0 {
 			return truncated()
 		}
-		b, err := json.Marshal(data)
-		if err != nil {
+		start := buf.Len()
+		if err := encoder.Encode(data); err != nil {
+			if err == errRowTooLarge {
+				if buf.Len() == start {
+					return truncated()
+				}
+				return buf.String()[:start] + `],"truncated":true}`, nil
+			}
 			return "", resultError("Cannot encode the result row.")
 		}
-		if len(b) > remaining {
-			return truncated()
-		}
-		if count > 0 {
-			buf.WriteByte(',')
-		}
-		buf.Write(b)
 		count++
 	}
 	if err := rows.Err(); err != nil {

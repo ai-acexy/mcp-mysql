@@ -140,6 +140,29 @@ func (s *largeRowSession) QueryContext(context.Context, string, []driver.NamedVa
 	return &oneRow{values: []driver.Value{s.data}}, nil
 }
 
+func TestTransportBudget(t *testing.T) {
+	// 原始结果小于 32 MiB，外层 JSON 的二次转义会超过 SDK 默认帧大小。
+	data := bytes.Repeat([]byte{'"'}, 4<<20)
+	db := &profilePool{DB: sql.OpenDB(largeRowConnector{data: data})}
+	defer db.Close()
+	p := config.Profile{Policy: config.Policy{Database: "d", Databases: []string{"d"}, Allow: config.Permissions{Select: true}}, MaxRows: 1, MaxBytes: 32 << 20, QueryTimeout: 10 * time.Second}
+	raw, err := (queryTarget{pool: db}).runQuery(t.Context(), p, executeInput{SQL: "SELECT v FROM t"})
+	if err != nil || !json.Valid([]byte(raw)) || !strings.Contains(raw, `"rows":[],"truncated":true`) {
+		t.Fatal("escaped row exceeded transport limit", err)
+	}
+	for _, delta := range []int{-1, 0} {
+		value := []string{"中文\n\t<>&\u2028\"\\"}
+		row, _ := json.Marshal(value)
+		text, _ := json.Marshal(string(row))
+		var buf strings.Builder
+		w := rowWriter{buf: &buf, remaining: len(row), checkWire: true, wireLeft: len(text) - 2 + delta}
+		err := json.NewEncoder(&w).Encode(value)
+		if delta < 0 && (err != errRowTooLarge || buf.Len() != 0) || delta == 0 && (err != nil || w.wireLeft != 0 || buf.String() != string(row)) {
+			t.Fatal("wire budget boundary", delta, err)
+		}
+	}
+}
+
 func BenchmarkLargeRowResponse(b *testing.B) {
 	for _, tc := range []struct {
 		name, text string

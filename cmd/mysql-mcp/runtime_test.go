@@ -59,15 +59,32 @@ func TestReloadDatabase(t *testing.T) {
 		}
 	}
 	checkTools()
+	for _, tc := range []struct {
+		args map[string]any
+		code string
+	}{
+		{map[string]any{"revision": initial}, "INVALID_PARAMS"},
+		{map[string]any{"profile": "dev"}, "INVALID_PARAMS"},
+		{map[string]any{"profile": nil}, "INVALID_PARAMS"},
+		{map[string]any{"profile": nil, "revision": nil}, "INVALID_PARAMS"},
+		{map[string]any{"profile": "", "revision": initial}, "INVALID_PARAMS"},
+		{map[string]any{"profile": "dev", "revision": initial + 1}, "CONFIGURATION_CHANGED"},
+		{map[string]any{"profile": "missing", "revision": initial}, "PERMISSION_DENIED"},
+	} {
+		msg := callMCP(t, cs, "reload_database", tc.args, true)
+		if !strings.Contains(msg, tc.code) || rt.revision != initial {
+			t.Fatal("invalid reconnect changed configuration", msg)
+		}
+	}
 	rt.reloadMu.Lock()
-	_, busy := rt.reload(t.Context())
+	_, busy := rt.reload(t.Context(), reloadInput{})
 	rt.reloadMu.Unlock()
 	if busy == nil || !strings.Contains(busy.Error(), "RELOAD_BUSY") {
 		t.Error("parallel reload accepted")
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := rt.reload(cancelled); !errors.Is(err, context.Canceled) || rt.revision != initial {
+	if _, err := rt.reload(cancelled, reloadInput{}); !errors.Is(err, context.Canceled) || rt.revision != initial {
 		t.Fatal("cancelled reload changed state")
 	}
 	for _, bad := range []string{"databases: [placeholder", "transport: http\nhttp: {token: placeholder, profiles: [stable]}\n" + base, base + "  invalid: {host: 127.0.0.1, port: 1, database: a, user: u, password: placeholder, permissions: [unknown]}"} {
@@ -144,6 +161,32 @@ func TestReloadDatabase(t *testing.T) {
 	}
 }
 
+func TestTargetedReconnect(t *testing.T) {
+	p := config.Profile{ConnectTimeout: time.Second, MaxOpen: 2}
+	spec := config.Config{YAMLPath: filepath.Join(t.TempDir(), "missing.yaml"), Profiles: map[string]config.Profile{"dev": p, "other": p}}
+	dev, other := &idleTestConnector{}, &idleTestConnector{}
+	old := openProfilePool(sessionConnector{Connector: dev}, p.MaxOpen)
+	untouched := openProfilePool(sessionConnector{Connector: other}, p.MaxOpen)
+	rt := &databaseRuntime{spec: spec, pools: map[string]*profilePool{"dev": old, "other": untouched}, revision: 17}
+	defer rt.close()
+	inUse := borrow(t, old.DB)
+	defer inUse.Close()
+	name, revision := "dev", 17
+	input := reloadInput{Profile: &name, Revision: &revision}
+	out, err := rt.reload(t.Context(), input)
+	if err != nil || out.Reconnected != name || out.Revision != revision || !out.Profiles[0].Available || out.Profiles[1].Status != "unknown" || out.ConnectionVerified {
+		t.Fatal("unexpected reconnect result", out, err)
+	}
+	if rt.pools["dev"] == old || len(dev.sessions) != 2 || len(other.sessions) != 0 || rt.pools["other"] != untouched || inUse.PingContext(t.Context()) != nil {
+		t.Fatal("reconnect affected another target or interrupted active SQL")
+	}
+	fresh := rt.pools[name]
+	fresh.connector.Connector = &retryConnector{stage: "connect", failure: errors.New("private failure")}
+	if _, err := rt.reload(t.Context(), input); err == nil || rt.pools[name] != fresh || rt.revision != revision || strings.Contains(err.Error(), "private") {
+		t.Fatal("failed reconnect replaced active pool or leaked details")
+	}
+}
+
 func TestReloadHTTPScope(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "http.yaml")
 	write := func(visible, access string) {
@@ -161,11 +204,15 @@ func TestReloadHTTPScope(t *testing.T) {
 	rt := newRuntime(spec)
 	initial := rt.revision
 	defer rt.close()
+	prod := "prod"
+	if _, err := rt.reload(t.Context(), reloadInput{Profile: &prod, Revision: &initial}); err == nil || toolDiagnostic(err).Code != "PERMISSION_DENIED" {
+		t.Fatal("hidden profile accepted for reconnect")
+	}
 	hidden := "transport: http\nhttp: {token: placeholder, profiles: [dev]}\ndatabases:\n  dev: {host: db.invalid, user: u, password: placeholder, database: d}\n  prod: {host: db.invalid, user: u, password: placeholder, database: internal, tablePermissions: [{permissions: [bad], tables: [x]}]}\n"
 	if err := os.WriteFile(path, []byte(hidden), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.reload(t.Context())
+	_, err = rt.reload(t.Context(), reloadInput{})
 	if err == nil {
 		t.Fatal("invalid hidden configuration accepted")
 	}
@@ -174,11 +221,11 @@ func TestReloadHTTPScope(t *testing.T) {
 		t.Fatal("hidden profile exposed")
 	}
 	write("dev, prod", "select")
-	if _, err := rt.reload(t.Context()); err == nil || !strings.Contains(err.Error(), "RESTART_REQUIRED") {
+	if _, err := rt.reload(t.Context(), reloadInput{}); err == nil || !strings.Contains(err.Error(), "RESTART_REQUIRED") {
 		t.Fatal("HTTP scope expansion accepted")
 	}
 	write("dev", "insert")
-	list, err := rt.reload(t.Context())
+	list, err := rt.reload(t.Context(), reloadInput{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +285,7 @@ func TestIsolatedProfiles(t *testing.T) {
 	if _, err := rt.execute(t.Context(), executeInput{Profile: "bad", SQL: "SELECT 1"}); err == nil || !strings.Contains(err.Error(), "MYSQL_TLS_FAILED") {
 		t.Fatal(err)
 	}
-	result, err := rt.reload(t.Context())
+	result, err := rt.reload(t.Context(), reloadInput{})
 	if err != nil || result.ConnectionVerified || len(result.Removed) != 0 || result.Revision != initial+1 {
 		t.Fatal("partial reload failed", err)
 	}
@@ -248,12 +295,12 @@ func TestIsolatedProfiles(t *testing.T) {
 		t.Fatal("reload must refresh and seed cache", calls.Load())
 	}
 	write(valid)
-	result, err = rt.reload(t.Context())
+	result, err = rt.reload(t.Context(), reloadInput{})
 	if err != nil || !result.ConnectionVerified || strings.Join(result.Removed, ",") != "bad" {
 		t.Fatal("unavailable profile removal", err)
 	}
 	write(bad)
-	result, err = rt.reload(t.Context())
+	result, err = rt.reload(t.Context(), reloadInput{})
 	if err != nil || len(result.Profiles) != 1 || result.Profiles[0].Available || len(rt.pools) != 0 {
 		t.Fatal("all unavailable configuration", err)
 	}
@@ -322,7 +369,7 @@ func TestReloadDrainsOutsideLock(t *testing.T) {
 		t.Fatal("query timed out before reload")
 	}
 	done := make(chan error, 1)
-	go func() { _, err := rt.reload(t.Context()); done <- err }()
+	go func() { _, err := rt.reload(t.Context(), reloadInput{}); done <- err }()
 	select {
 	case err := <-done:
 		if err != nil || rt.revision != 2 {
@@ -349,7 +396,7 @@ func TestRevisionAndRetirementLimit(t *testing.T) {
 		t.Fatal("invalid process revisions")
 	}
 	a.retiring.Store(2)
-	if _, err := a.reload(t.Context()); err == nil || toolDiagnostic(err).Code != "RELOAD_BUSY" {
+	if _, err := a.reload(t.Context(), reloadInput{}); err == nil || toolDiagnostic(err).Code != "RELOAD_BUSY" {
 		t.Fatal("unbounded retirement")
 	}
 }
@@ -405,7 +452,7 @@ func TestTableNameModeReload(t *testing.T) {
 			if len(s.calls) != 0 {
 				t.Fatal("list queried server mode")
 			}
-			out, err := rt.reload(t.Context())
+			out, err := rt.reload(t.Context(), reloadInput{})
 			if len(s.calls) != 1 {
 				t.Fatal("missing mode check")
 			}
