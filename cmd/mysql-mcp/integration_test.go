@@ -577,7 +577,7 @@ func testLocalReload(t *testing.T, p config.Profile, port, secret string) {
 		case <-time.After(time.Millisecond):
 		}
 	}
-	out, err := rt.reload(ctx)
+	out, err := rt.reload(ctx, reloadInput{})
 	if err != nil || !out.ConnectionVerified || out.Revision != old+1 {
 		t.Fatal("reload failed", err)
 	}
@@ -752,6 +752,23 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 		t.Fatal("denied table changed")
 	}
 	write(rules + "      - permissions: [bad]\n        tables: {" + a + ": [policy_items]}\n")
+	// 磁盘上已有无效改动。定向重连仍应使用已生效的配置和全新的物理连接。
+	connectionID := func() int64 {
+		t.Helper()
+		var id int64
+		if err := rt.pools["local"].QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+			t.Fatal(databaseError("connection", err))
+		}
+		return id
+	}
+	before := connectionID()
+	raw := callMCP(t, cs, "reload_database", map[string]any{"profile": "local", "revision": revision}, false)
+	var refreshed reloadResult
+	if json.Unmarshal([]byte(raw), &refreshed) != nil || refreshed.Reconnected != "local" || refreshed.Revision != revision || connectionID() == before {
+		t.Fatal("targeted reconnect did not refresh the physical connection at the same revision")
+	}
+	exec("SELECT * FROM "+b+".policy_items", "PERMISSION_DENIED")
+	t.Log("targeted reconnect preserved policy and revision with pending YAML edits")
 	msg := callMCP(t, cs, "reload_database", map[string]any{}, true)
 	if !strings.Contains(msg, "UNKNOWN_PERMISSION") || !strings.Contains(msg, "DUPLICATE_TABLE_PERMISSION") || strings.Contains(msg, password) || rt.revision != revision {
 		t.Fatal("unexpected invalid reload response")

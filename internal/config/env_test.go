@@ -37,9 +37,13 @@ func TestEnvironment(t *testing.T) {
 	}
 }
 func TestAliasCollision(t *testing.T) {
-	_, err := read([]string{"MCP_MYSQL_PROFILES=dev,dev_ssh", "MCP_MYSQL_DEV_DATABASE=dev", "MCP_MYSQL_DEV_SSH_DATABASE=dev"})
-	if err == nil || !strings.Contains(err.Error(), "conflicting") {
-		t.Fatal(err)
+	for _, suffix := range []string{"_ssh", "_proxy", "_default"} {
+		for _, names := range []string{"dev,dev" + suffix, "dev" + suffix + ",dev"} {
+			_, err := read([]string{"MCP_MYSQL_PROFILES=" + names, "MCP_MYSQL_DEV_DATABASE=dev", "MCP_MYSQL_DEV" + strings.ToUpper(suffix) + "_DATABASE=dev"})
+			if err == nil || !strings.Contains(err.Error(), "conflicting") {
+				t.Fatal(names, err)
+			}
+		}
 	}
 }
 

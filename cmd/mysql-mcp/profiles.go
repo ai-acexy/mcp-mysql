@@ -52,17 +52,35 @@ type profileList struct {
 	Profiles        []profileInfo `json:"profiles"`
 }
 
+// 配置版本内的授权信息只构建一次，每次调用只填充连接状态。
+func describeProfiles(spec config.Config) []profileInfo {
+	profiles := make([]profileInfo, 0, len(spec.Profiles))
+	for _, name := range slices.Sorted(maps.Keys(spec.Profiles)) {
+		p := spec.Profiles[name]
+		profiles = append(profiles, profileInfo{Name: name, Description: p.Description, Databases: p.Databases, DefaultDatabase: p.Database, Permissions: p.Allow.Names(), TablePermissions: groupedTables(p.TablePermissions)})
+	}
+	return profiles
+}
+
+func (rt *databaseRuntime) snapshot() profileList {
+	profiles := slices.Clone(rt.descriptions)
+	if profiles == nil {
+		profiles = describeProfiles(rt.spec)
+	}
+	return profileList{Revision: rt.revision, ReloadSupported: rt.spec.YAMLPath != "", Profiles: profiles}
+}
+
 func (rt *databaseRuntime) list(ctx context.Context) profileList {
 	rt.mu.RLock()
-	snapshot := databaseRuntime{spec: rt.spec, pools: rt.pools, poolErrors: rt.poolErrors, revision: rt.revision}
+	snapshot := databaseRuntime{spec: rt.spec, pools: rt.pools, poolErrors: rt.poolErrors, revision: rt.revision, descriptions: rt.descriptions}
 	rt.mu.RUnlock()
 	out, _ := snapshot.probeProfiles(ctx, false)
 	return out
 }
 
 var errProbeTimeout = errors.New("profile probe timeout")
-var errListTimeout = errors.New("profile list timeout")
-var probePending = problem("POOL", "PROBE_TIMEOUT", "The list deadline expired. Health is unknown.", "Check again later or verify the profile directly.")
+var errListTimeout = errors.New("profile probe budget expired")
+var probePending = problem("POOL", "PROBE_TIMEOUT", "The probe budget expired. Health is unknown.", "Check the profile directly if needed.")
 
 func (p *profilePool) checkTableMode(ctx context.Context) (bool, *diagnostic) {
 	var lower int
@@ -84,19 +102,20 @@ func (p *profilePool) checkTableMode(ctx context.Context) (bool, *diagnostic) {
 // Probe only profiles visible under HTTP scope and permissions. Time pools independently and return them in alias order.
 func (rt *databaseRuntime) probeProfiles(ctx context.Context, force bool) (profileList, *config.ValidationError) {
 	spec := rt.spec
-	if !force {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, 3*time.Second, errListTimeout)
-		defer cancel()
+	budget := 3 * time.Second
+	if force {
+		budget = 5 * time.Second
 	}
+	ctx, cancel := context.WithTimeoutCause(ctx, budget, errListTimeout)
+	defer cancel()
 
-	out := profileList{Revision: rt.revision, ReloadSupported: spec.YAMLPath != "", Profiles: make([]profileInfo, len(spec.Profiles))}
+	out := rt.snapshot()
 	var probes sync.WaitGroup
 	conflicts := make([]*config.ValidationError, len(out.Profiles))
-	for i, name := range slices.Sorted(maps.Keys(spec.Profiles)) {
-		p := spec.Profiles[name]
+	for i := range out.Profiles {
 		info := &out.Profiles[i]
-		*info = profileInfo{Name: name, Description: p.Description, Databases: p.Databases, DefaultDatabase: p.Database, Permissions: p.Allow.Names(), TablePermissions: groupedTables(p.TablePermissions)}
+		name := info.Name
+		p := spec.Profiles[name]
 		db := rt.pools[name]
 		if db == nil {
 			info.Failure = rt.unavailable(name)

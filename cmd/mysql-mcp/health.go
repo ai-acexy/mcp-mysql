@@ -12,7 +12,8 @@ const healthTTL = 30 * time.Second
 // Health belongs to the pool. A replacement with the same alias starts with no cached status.
 type profilePool struct {
 	*sql.DB
-	health poolHealth
+	connector sessionConnector
+	health    poolHealth
 }
 
 type poolHealth struct {
@@ -21,6 +22,13 @@ type poolHealth struct {
 	failure    *diagnostic
 	probing    chan struct{}
 	generation uint64
+}
+
+// 定向重连只读取其他连接的缓存，不能为刷新列表额外访问它们。
+func (h *poolHealth) cached() (bool, *diagnostic) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return time.Now().Before(h.expires), h.failure
 }
 
 func pingReason(err error) *diagnostic {
@@ -85,7 +93,11 @@ func (p *profilePool) probe(ctx context.Context, force bool, afterPing func() *d
 		}
 		h.mu.Lock()
 		if start == h.generation {
-			if !busy && (ctx.Err() == nil || context.Cause(ctx) == errProbeTimeout) {
+			if force && context.Cause(ctx) == errListTimeout {
+				// 重载复用旧池时，过期前的成功缓存不能掩盖本轮探测超时。
+				h.expires = time.Time{}
+				h.failure = nil
+			} else if !busy && (ctx.Err() == nil || context.Cause(ctx) == errProbeTimeout) {
 				h.failure = result
 				h.expires = time.Now().Add(healthTTL)
 			}

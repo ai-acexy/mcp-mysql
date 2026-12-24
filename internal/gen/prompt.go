@@ -152,10 +152,8 @@ func availableAlias(name string, profiles []profile) bool {
 	if !config.ValidProfileAlias(name) {
 		return false
 	}
-	// 展平配置时，代理或跳板的 HOST 等字段可能与另一连接的字段重名。
 	for _, p := range profiles {
-		if name == p.name || name == p.name+"_ssh" || p.name == name+"_ssh" ||
-			name == p.name+"_proxy" || p.name == name+"_proxy" {
+		if config.ProfileAliasesConflict(name, p.name) {
 			return false
 		}
 	}

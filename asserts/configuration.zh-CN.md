@@ -22,7 +22,7 @@
 
 - 通过 `npx` 启动时需要 Node.js 20+，并启用 npm 可选依赖。运行 `npx -y @acexy/mysql-mcp --version` 检查启动器版本。使用 MySQL 8.x，账号仅授予必要权限。
 - **连接配置（profile）** 以别名区分。`databases.dev` 中的 `dev` 是调用 `sql_execute` 时使用的别名，`database` 才是这份连接可以访问的 MySQL 库名。
-- 可配置 1 至 32 个别名，格式为 `^[a-z][a-z0-9_]{0,47}$`。避开保留名 `http` 和可能冲突的组合，例如 `dev` 与 `dev_ssh`。每份连接独立设置账号、路径、限制和权限。
+- 可配置 1 至 32 个别名，格式为 `^[a-z][a-z0-9_]{0,47}$`。避开保留名 `http` 和可能冲突的组合，例如 `dev` 与 `dev_ssh`、`dev_proxy` 或 `dev_default`。每份连接独立设置账号、路径、限制和权限。
 - 默认使用 stdio、端口 3306、仅允许 SELECT，默认库取列表首项。所有路径默认关闭 MySQL TLS。远程连接建议设置 `tls: true` 或对应连接的 `TLS_ENABLED`，启用证书校验。
 - 请在本地替换示例值。不要把凭据写入聊天、命令参数、连接描述或版本库。
 
@@ -300,7 +300,12 @@ MCP 自动读取 MySQL 实例的 [`lower_case_table_names`](https://dev.mysql.co
 | --- | --- | --- |
 | `list_database_profiles` | `{}` | 首次使用、连接异常、收到 `CONFIGURATION_CHANGED` 或用户要求查看状态时列举 |
 | `sql_execute` | 必填 `profile`、`sql`，写入和 DDL 另需 `revision`，`params` 可选 | 检查目标库和权限后执行一条语句。使用最近一次成功列举或重载返回的 `profiles[].name` 原值及顶层 `revision` |
-| `reload_database` | `{}`，仅 YAML | 按用户要求热加载 YAML，可新增、移除或更新连接配置，按需重建连接池。不能传入文件名、凭据或权限 |
+| `reload_database` | `profile` 和 `revision`，仅 YAML | 按当前生效的配置重连指定的授权连接 |
+| `reload_database` | `{}`，仅 YAML | 用户明确要求时应用整份 YAML 改动。不能传入文件路径、凭据或权限 |
+
+只重连 `dev` 时，用最新版本号替换 `1`，传入 `{"profile":"dev","revision":1}`。两个字段必须同时提供，版本过期返回 `CONFIGURATION_CHANGED`。服务端在该连接的 `connectTimeout` 内尝试用新池建连并 Ping。失败保留原池，成功返回 `reconnected: "dev"`，版本不变，尚未应用的 YAML 修改不会生效。其他连接沿用缓存，缓存缺失或过期时状态为 `unknown`。`connectionVerified` 汇总整个列表，请单独确认目标状态。
+
+用户要求重连时可直接调用。临时断连阻塞任务时，助手对同一次故障可自主重连一次。失败后停止并报告，不轮询、不改用 `{}`，不自动重放结果不明的写入或 DDL。SQL 错误、查询超时、认证失败和连接池忙都不应触发自主重连。
 
 ### 确认当前权限
 
@@ -320,7 +325,7 @@ MCP 自动读取 MySQL 实例的 [`lower_case_table_names`](https://dev.mysql.co
 | `RESTART_REQUIRED` | 传输方式或 HTTP 设置发生变化，需要重启服务。 |
 | 调用超时或响应丢失 | 先调用 `list_database_profiles` 确认当前版本，再继续操作。 |
 
-进程启动时随机生成一个正整数作为 `revision`。每次成功重载都会递增，即使文件内容没变。等待连接的旧请求会中止。服务在执行前和每次查询重试前复核版本。已通过最终校验的语句可以按原权限完成，旧连接池在后台排空并关闭。
+进程启动时随机生成一个正整数作为 `revision`。每次成功全量重载 YAML 都会递增，即使文件内容没变。等待连接的旧请求会中止。服务在执行前和每次查询重试前复核版本。已通过最终校验的语句可以按原权限完成，旧连接池在后台排空并关闭。
 
 <details>
 <summary>查看将单库表权限应用到 dev 后的重载响应示例</summary>
@@ -395,7 +400,7 @@ MCP 自动读取 MySQL 实例的 [`lower_case_table_names`](https://dev.mysql.co
 
 - 工具注册不要求数据库在线。同一会话连续执行 SQL 或切换已知连接时，复用最近一次列举或重载返回的列表和版本。语法错误和权限拒绝无需重新列举。
 - 每个连接池独立缓存探测结果 30 秒，成功和失败都会缓存，并发列举共享正在进行的探测。SQL 成功会刷新状态，连接失败会使缓存失效。重载会强制重新探测。需要额外核对表名模式时，探测缓存包含该检查的失败结果，避免成功的 Ping 掩盖故障。
-- 普通列举并行探测可见连接，共享 3 秒总时限。新连接使用各自的 `connectTimeout`，有空闲连接时限时 3 秒。重载采用每个连接各自的时限。
+- 普通列举并行探测可见连接，共享 3 秒总时限。新连接使用各自的 `connectTimeout`，有空闲连接时限时 3 秒。全量重载 YAML 时强制探测，所有连接共享 5 秒探测预算，各自的时限仍然有效。预算只覆盖探测阶段。
 - `status: "unknown"` 表示暂时无法确认状态。共享时限耗尽时返回 `PROBE_TIMEOUT`，不缓存本次超时，可稍后再查。建池失败则需修正配置或凭据后重载或重启。
 
 ## 多连接与跨库联查
@@ -689,7 +694,7 @@ ORDER BY ORDINAL_POSITION
 
 服务同时受理最多 16 个 SQL 调用（含等待连接的请求）和 8 个其他工具调用，原始参数合计最多 64 MiB。连接池满时排队，等待时间计入查询时限。结果大小按单次响应限制，多条大结果查询并发时内存占用会增加。HTTP 请求体最多 10 MiB。客户端断开会取消工具上下文，写入仍可能已经生效。
 
-探索性查询建议主动使用 `LIMIT`。结果截断时会关闭物理连接以停止读取剩余数据。字节预算限制返回 JSON，驱动仍可能读取完整行。HTTP 每次写入或刷新时重新设置 15 秒写入期限。
+探索性查询建议主动使用 `LIMIT`。结果截断时会关闭物理连接以停止读取剩余数据。字节预算限制返回 JSON，驱动仍可能读取完整行。查询文本经 MCP 二次转义后还受传输预算限制，16 MiB 中为协议封装预留 4 KiB。遇到超过任一预算的行时，从该行起截断并返回 `truncated: true`。客户端可能有更低的限制。HTTP 每次写入或刷新时重新设置 15 秒写入期限。
 
 ## 常见问题
 
@@ -700,11 +705,11 @@ ORDER BY ORDINAL_POSITION
 | 现象 | 排查方法 |
 | --- | --- |
 | `REVISION_REQUIRED` | 写入与 DDL 必须传入目标连接所在列表的顶层版本号。 |
-| `PROBE_TIMEOUT` | 列举连接的 3 秒总预算已用尽，请稍后再检查该连接。 |
+| `PROBE_TIMEOUT` | 探测共享预算已用尽（列举 3 秒，全量重载 5 秒），当前状态未知。请核对生效版本，探测超时仍可能已应用配置。 |
 | `TABLE_NAME_CONFLICT` | 如果服务器不区分大小写，请检查库名和表名是否仅大小写不同，或包含非 ASCII 字符。 |
 | `SQL_UNSUPPORTED` | 根据 `hint` 检查语法、会话 SQL 模式或不受支持的语句选项。 |
 | `RESULT_ERROR` | 检查结果预算和返回列数。执行写入和 DDL 前至少需要 96 字节预算。 |
-| `POOL_BUSY` / `HEALTH_CHANGED` | 池已满或探测期间状态变化时无法确认状态，返回 available=false 和原因，不缓存为故障。稍后重查。 |
+| `POOL_BUSY` / `HEALTH_CHANGED` | 池已满或探测期间状态变化时无法确认状态，返回 available=false 和原因，不缓存为故障。定向重连遇到池满时停止。 |
 | `PROXY` | 检查代理可达性、认证、HTTPS 证书或 CONNECT 策略。 |
 | `SSH` | 根据错误码检查跳板机、主机密钥、私钥、登录认证或转发权限。 |
 | `MYSQL` | 检查 MySQL 监听、认证、TLS、数据库名称及账号授权。 |
@@ -716,7 +721,7 @@ ORDER BY ORDINAL_POSITION
 | HTTP 429 | 最多并发处理 32 个已认证请求。按 Retry-After 等待。 |
 | `CONFIGURATION_CHANGED` | 重新列举并确认目标。不要自动重试结果不明的写入。 |
 | `PERMISSION_DENIED` | 停止调用。核对 MCP 环境、数据库范围和操作权限。 |
-| `RELOAD_BUSY` | 另一次重载正在进行，或已有两批旧连接池尚未排空。等待后再请求重载。 |
+| `RELOAD_BUSY` | 另一次重连或重载正在进行，或已有两批旧连接池尚未排空。报告忙碌状态并停止。 |
 | `RELOAD_FAILED` | 查看[配置错误详情](#定位重载失败的原因)。校验失败时原配置继续生效。 |
 | `RESTART_REQUIRED` | 传输方式或 HTTP 设置发生变化，需要重启服务。 |
 | MySQL 1045 / 3159 | 分别核对认证与允许的来源，或服务端对安全传输的要求。 |
@@ -790,7 +795,7 @@ ORDER BY ORDINAL_POSITION
 | `QUERY_TIMEOUT` | `limits.queryTimeout` | `15s` | 包括等待连接和读取结果的时间。 上限 30m。 |
 | `MAX_OPEN_CONNS` | `limits.maxOpenConns` | `4` | 每个池最多打开的连接数。 上限 128。 |
 | `MAX_ROWS` | `limits.maxRows` | `500` | 最多返回的行数。 上限 100000。 |
-| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。上限 33554432 字节（32 MiB）。写入和 DDL 至少需要 96 字节。 |
+| `MAX_RESULT_BYTES` | `limits.maxResultBytes` | `524288` | 结果 JSON 的字节预算，不含 MCP 外层封装。配置上限 33554432 字节（32 MiB）。传输预算可能使结果提前截断。写入和 DDL 至少需要 96 字节。 |
 
 空闲期间不会周期性发送 MySQL Ping。每个连接池最多保留两个空闲连接，空闲回收时间为 2 分钟，连接总寿命为 15 分钟。若代理或跳板机关闭了空闲连接，下次访问可能需要重新建连。仅符合条件的读取可重试一次。
 

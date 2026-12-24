@@ -168,6 +168,8 @@ Start with read-only access. Ask for missing connection details, then list autho
 
 使用 `list_database_profiles` 查看可用环境和权限，再调用 `sql_execute`。YAML 模式额外提供 `reload_database`，重载成功后直接使用返回的完整授权列表 `profiles` 和版本 `revision`。详见[文件配置](asserts/configuration.zh-CN.md#yaml)。
 
+只重连 `dev` 时，用当前版本号替换 `1`，向 `reload_database` 传入 `{"profile":"dev","revision":1}`。定向重连保留当前配置和版本。临时网络故障阻塞任务时，助手可自主尝试一次。只有需要应用整份 YAML 的改动时才传 `{}`。
+
 ```json
 {
   "profile": "dev",
@@ -176,7 +178,7 @@ Start with read-only access. Ask for missing connection details, then list autho
 }
 ```
 
-请将 `1` 替换为最近响应中的 `revision`。每次启动随机生成初始版本号。写入和 DDL 必须传入最新版本号，查询也建议传入。固定 SQL 可直接执行，省略 `params`。动态值或不可信的输入用不加引号的 `?` 占位，按顺序放入 `params` 字符串数组。连续查询或切换已知连接时，复用最近一次列举或重载返回的列表及版本。连接状态缓存 30 秒，重载会强制重新探测。如果重载响应丢失，请重新列举以确认当前版本。
+请将 `1` 替换为最近响应中的 `revision`。每次启动随机生成初始版本号。写入和 DDL 必须传入最新版本号，查询也建议传入。固定 SQL 可直接执行，省略 `params`。动态值或不可信的输入用不加引号的 `?` 占位，按顺序放入 `params` 字符串数组。连续查询或切换已知连接时，复用最近一次列举或重载返回的列表及版本。连接状态缓存 30 秒，全量重载时所有连接的并行探测共享 5 秒预算。如果响应丢失，请列举一次确认当前版本。
 
 查看各连接的 `available` 和失败时的 `error` 对象（`layer`、`code`、`message`、`hint`）。当 `status` 为 `unknown` 时，`available: false` 表示暂时无法确认连接状态，请稍后再检查。单个连接不可用不影响其他连接。
 

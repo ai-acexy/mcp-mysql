@@ -140,35 +140,44 @@ func TestColdAndIdleProbeTimeouts(t *testing.T) {
 		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"dev": {ConnectTimeout: 8 * time.Second}}}, pools: map[string]*profilePool{"dev": pool}}
 		rt.probeProfiles(t.Context(), true)
 		rt.probeProfiles(t.Context(), true)
-		if len(budgets) != 2 || budgets[0] != 8*time.Second || budgets[1] != 3*time.Second {
+		if len(budgets) != 2 || budgets[0] != 5*time.Second || budgets[1] != 3*time.Second {
 			t.Fatal(budgets)
 		}
 	})
 }
 
-func TestListDeadline(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var calls atomic.Int32
-		slow := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(ctx context.Context) error {
-			if calls.Add(1) == 1 {
-				<-ctx.Done()
-				return ctx.Err()
+func TestProbeDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		force  bool
+		budget time.Duration
+	}{{false, 3 * time.Second}, {true, 5 * time.Second}} {
+		synctest.Test(t, func(t *testing.T) {
+			var calls atomic.Int32
+			slow := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(ctx context.Context) error {
+				if calls.Add(1) == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}})}
+			defer slow.Close()
+			fast := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { return nil }})}
+			defer fast.Close()
+			rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"fast": {}, "slow": {ConnectTimeout: time.Minute}}}, pools: map[string]*profilePool{"fast": fast, "slow": slow}}
+			if tc.force {
+				slow.health.update(true)
 			}
-			return nil
-		}})}
-		defer slow.Close()
-		fast := &profilePool{DB: sql.OpenDB(probeDriver{ping: func(context.Context) error { return nil }})}
-		defer fast.Close()
-		rt := databaseRuntime{spec: config.Config{Profiles: map[string]config.Profile{"fast": {}, "slow": {ConnectTimeout: time.Minute}}}, pools: map[string]*profilePool{"fast": fast, "slow": slow}}
-		start := time.Now()
-		got := rt.list(t.Context()).Profiles
-		if time.Since(start) != 3*time.Second || !got[0].Available || got[1].Status != "unknown" || got[1].Failure != probePending {
-			t.Fatal("list budget not enforced", got)
-		}
-		if !rt.list(t.Context()).Profiles[1].Available || calls.Load() != 2 {
-			t.Fatal("list timeout cached as failure")
-		}
-	})
+			start := time.Now()
+			result, _ := rt.probeProfiles(t.Context(), tc.force)
+			got := result.Profiles
+			if time.Since(start) != tc.budget || !got[0].Available || got[1].Status != "unknown" || got[1].Failure != probePending {
+				t.Fatal("probe budget not enforced", got)
+			}
+			if !rt.list(t.Context()).Profiles[1].Available || calls.Load() != 2 {
+				t.Fatal("probe timeout cached as failure")
+			}
+		})
+	}
 }
 
 func TestStaleProbeAndBusyStatus(t *testing.T) {

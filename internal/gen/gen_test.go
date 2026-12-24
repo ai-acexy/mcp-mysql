@@ -85,7 +85,7 @@ func TestRetryInvalidInputsAndConfirmDDL(t *testing.T) {
 	cfg, _, log := generate(t, "en", "33", "0", "2", "http", "Bad", "dev", "sys", "a,a", "a,*", "a,b", "3", "1", "0", "3", "?", "y",
 		"1", "a.logs", "logs,logs", "logs", "5", "1,1", "6", "5", "", "5", "2", "y",
 		"1", "logs", "users", "5", "1,5", "y", "n",
-		"dev", "dev_proxy", "dev_ssh", "audit", "prod", "4", "logs", "4", "5", "3,1", "", "")
+		"dev", "dev_proxy", "dev_ssh", "dev_default", "audit", "prod", "4", "logs", "4", "5", "3,1", "", "")
 	dev := cfg.Profiles["dev"]
 	if !dev.Allow.Delete || dev.Allow.DDL || dev.TablePermissions["a"]["logs"] != (config.Permissions{Insert: true}) ||
 		dev.TablePermissions["a"]["users"] != (config.Permissions{Select: true, DDL: true}) ||
