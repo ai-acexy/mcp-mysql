@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -25,62 +26,78 @@ const (
 type httpRequestKey struct{}
 
 // Limit each write separately so SQL and streaming waits do not consume the write budget.
-type streamWriter struct{ http.ResponseWriter }
+type streamWriter struct {
+	http.ResponseWriter
+	status int
+}
 
-func (w streamWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w streamWriter) arm() {
+func (w *streamWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *streamWriter) arm() {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(15 * time.Second))
 }
-func (w streamWriter) clear() {
+func (w *streamWriter) clear() {
 	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Time{})
 }
-func (w streamWriter) WriteHeader(code int) {
+
+// 首次写入或刷新会隐式发送 200。临时响应不能覆盖最终状态。
+func (w *streamWriter) beginWrite(code int) {
+	if w.status == 0 && code >= 200 {
+		w.status = code
+	}
 	w.arm()
+}
+func (w *streamWriter) WriteHeader(code int) {
+	w.beginWrite(code)
 	defer w.clear()
 	w.ResponseWriter.WriteHeader(code)
 }
-func (w streamWriter) Write(data []byte) (int, error) {
-	w.arm()
+func (w *streamWriter) Write(data []byte) (int, error) {
+	w.beginWrite(http.StatusOK)
 	defer w.clear()
 	return w.ResponseWriter.Write(data)
 }
-func (w streamWriter) FlushError() error {
-	w.arm()
+func (w *streamWriter) FlushError() error {
+	w.beginWrite(http.StatusOK)
 	defer w.clear()
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
-func (w streamWriter) Flush() { _ = w.FlushError() }
+func (w *streamWriter) Flush() { _ = w.FlushError() }
 
-func matchesHTTPHost(r *http.Request, listen netip.AddrPort) bool {
-	host, err := netip.ParseAddrPort(r.Host)
-	if err != nil || host.Port() != listen.Port() {
-		return false
-	}
-	want := listen.Addr().Unmap()
-	if want.IsUnspecified() {
-		// 通配监听时只接受这条 TCP 连接实际到达的本机地址，不信任代理转发头。
-		local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
-		if !ok {
-			return false
-		}
-		want = local.AddrPort().Addr().Unmap()
-	}
-	return host.Addr().Unmap() == want
-}
-
-func protected(h *config.HTTP, next http.Handler) http.Handler {
+func protected(h *config.HTTP, next http.Handler, output io.Writer) http.Handler {
 	slots := make(chan struct{}, maxHTTPRequests)
-	listen, _ := netip.ParseAddrPort(h.Address)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !matchesHTTPHost(r, listen) || r.URL.Path != h.Path || r.URL.RawQuery != "" {
+	access := log.New(output, "", log.LstdFlags)
+	return http.HandlerFunc(func(raw http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		w := &streamWriter{ResponseWriter: raw}
+		path, reason := h.Path, "mcp"
+		defer func() {
+			if r.Context().Err() != nil {
+				reason = "canceled"
+			} else if w.status == 0 {
+				reason = "aborted"
+			}
+			access.Printf("mysql-mcp: HTTP remote=%q method=%.16q path=%q status=%d duration=%s reason=%s",
+				r.RemoteAddr, r.Method, path, w.status, time.Since(start), reason)
+		}()
+		defer w.arm() // 在处理器返回后为 net/http 的最终刷新设置时限。
+		// 未匹配的路径和查询串可能含有凭据，只记录拒绝原因。
+		if r.URL.Path != h.Path {
+			path, reason = "<unmatched>", "path"
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.RawQuery != "" {
+			reason = "query"
 			http.NotFound(w, r)
 			return
 		}
 		if os := r.Header.Values("Origin"); len(os) > 1 || len(os) == 1 && !slices.Contains(h.Origins, os[0]) {
+			reason = "origin"
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		if len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+h.Token)) != 1 {
+			reason = "auth"
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -89,16 +106,18 @@ func protected(h *config.HTTP, next http.Handler) http.Handler {
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
 		default:
+			reason = "busy"
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "Server busy. Try again later.", http.StatusTooManyRequests)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBody)
+		r.Body = http.MaxBytesReader(raw, r.Body, maxHTTPBody)
 		// Older SDK protocols detach cancellation. In stateless mode this POST owns the call.
 		r = r.WithContext(context.WithValue(r.Context(), httpRequestKey{}, r.Context()))
-		stream := streamWriter{w}
-		defer stream.arm() // Cover the final net/http flush after the handler returns.
-		next.ServeHTTP(stream, r)
+		next.ServeHTTP(w, r)
+		if w.status == 0 && r.Context().Err() == nil {
+			w.status = http.StatusOK
+		}
 	})
 }
 
@@ -107,14 +126,16 @@ func httpHandler(s *mcp.Server, h *config.HTTP) http.Handler {
 		Stateless:                    true,
 		MaxRequestBodyBytes:          maxHTTPBody,
 		PropagateRequestCancellation: true,
+		// Docker 和代理可经回环转发并保留外部 Host。外层仍校验 Origin 和令牌。
+		DisableLocalhostProtection: true,
 	})
-	return protected(h, handler)
+	return protected(h, handler, os.Stderr)
 }
 
 func logHTTPStartup(w io.Writer, addr *net.TCPAddr) {
 	fmt.Fprintf(w, "mysql-mcp: HTTP listening on %s\n", addr)
 	if !addr.IP.IsLoopback() {
-		fmt.Fprintln(w, "mysql-mcp: WARNING: Non-loopback HTTP may expose this service to other hosts. Bearer tokens, SQL and results travel in plaintext. Restrict network access and use TLS or an encrypted tunnel.")
+		fmt.Fprintln(w, "mysql-mcp: WARNING: Non-loopback HTTP accepts any Host header and may expose this service to other hosts. Bearer tokens, SQL and results travel in plaintext. Restrict network access and use TLS or an encrypted tunnel.")
 	}
 }
 

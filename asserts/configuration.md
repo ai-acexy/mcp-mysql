@@ -600,9 +600,13 @@ With both groups present, the proxy connects to the jump host, which opens a cha
 
 After binding successfully, the server prints the listening IP and port to `stderr`, for example `mysql-mcp: HTTP listening on 127.0.0.1:8080`. This confirms only that the HTTP port is open. Use `list_database_profiles` to check database connectivity.
 
+When an HTTP request finishes, the server logs one line to `stderr` with the time, peer address, method, endpoint, HTTP status, duration and reason. Unmatched paths appear as `<unmatched>`. Logs omit headers, query strings, SQL, parameters and results. Behind a proxy, the peer address belongs to the proxy. A request marked `reason=mcp` reached the MCP handler. HTTP 200 can still carry a tool error. Stdio mode emits no HTTP logs.
+
 **Any non-loopback address triggers a startup warning.** Other hosts may be able to reach the service. HTTP sends the Bearer token, SQL and results in plaintext. Restrict network access and use a TLS-terminating proxy or an encrypted tunnel for remote connections. MySQL TLS only protects the database connection.
 
-To listen on one interface, set `http.host` to its IP, such as `192.168.1.10`. Use `0.0.0.0` for all IPv4 interfaces or `"::"` for all IPv6 interfaces. Clients must use the actual server IP and port, such as `http://192.168.1.10:8080/mcp`. A reverse proxy must set the upstream `Host` to the IP and port it connects to.
+The server listens on `127.0.0.1` by default. Use a local interface IP, `0.0.0.0` for all IPv4 interfaces or `"::"` for all IPv6 interfaces. Docker and reverse proxies can preserve the original `Host` even when forwarding over loopback. The server does not use `Host` for DNS rebinding protection. Path, Origin and Bearer token checks still apply.
+
+If Docker Desktop forwards requests to the host's loopback interface, keep the default bind address and set `http.port` to `13256`. Restart the server and connect from the container using `http://host.docker.internal:13256/mcp`. Use this hostname only in the client URL.
 
 ### YAML transport settings
 
@@ -750,7 +754,7 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | A profile is missing | Check the active configuration, permissions and HTTP profile list. Reload YAML or restart after environment changes. |
 | Ping works, query fails | Check the MySQL 8.x session, `utf8mb4`, exact database spelling, object existence and MySQL grants. |
 | TLS error through SSH | Verify the database CA and `TLS_SERVER_NAME` against the MySQL certificate, independently of the SSH host key. |
-| HTTP 401 / 403 / 404 | Check the bearer token, exact Origin, then Host, port and path. |
+| HTTP 401 / 403 / 404 | Check the access log's `reason`. For 401 check the token (`auth`), for 403 check `origin`, and for 404 check the endpoint (`path`) or remove the query string (`query`). |
 
 ## Environment variables
 
@@ -772,7 +776,7 @@ Only for `transport: http`. Omit the entire group for stdio.
 | --- | --- | --- | --- |
 | `MCP_MYSQL_HTTP_TOKEN` | `http.token` | Required | Bearer token without whitespace. |
 | `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | Required | List of aliases visible to token holders. |
-| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | Numeric IPv4 or IPv6 address, including wildcards. Request `Host` must match the destination IP and port. |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | Numeric IPv4 or IPv6 bind address, including wildcards. Controls which network interfaces the server listens on. |
 | `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | Listener port. |
 | `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | Absolute endpoint path without query or fragment. |
 | `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | Exact origins such as `https://client.example.com`. Requests with Origin are denied by default. |

@@ -600,9 +600,13 @@ databases:
 
 监听成功后，服务会向 `stderr` 输出监听 IP 和端口，例如 `mysql-mcp: HTTP listening on 127.0.0.1:8080`。这仅表示 HTTP 端口已监听，数据库连通性可通过 `list_database_profiles` 查看。
 
+HTTP 请求处理结束时，服务默认向 `stderr` 写一行访问日志，包括时间、直连对端地址、方法、端点、HTTP 状态码、耗时和处理原因。未匹配的路径显示为 `<unmatched>`。日志不记录请求头、查询串、SQL、参数或结果。代理转发时看到的是代理地址。`reason=mcp` 表示请求已交给 MCP，HTTP 200 仍可能包含工具错误。stdio 模式不输出这些日志。
+
 **监听非回环地址时，启动日志会额外打印安全警告。** 其他主机可能访问该服务，HTTP 会明文传输 Bearer 令牌、SQL 和结果。请限制网络访问，跨主机时使用提供 TLS 的反向代理或加密隧道。MySQL TLS 只保护到数据库的连接。
 
-要监听指定网卡，可将 `http.host` 设为该网卡的 IP，例如 `192.168.1.10`。使用 `0.0.0.0` 监听全部 IPv4 接口，使用 `"::"` 监听全部 IPv6 接口。客户端请使用服务器的实际 IP 和端口，例如 `http://192.168.1.10:8080/mcp`。使用反向代理时，代理发给 MCP 的 `Host` 必须匹配上游实际连接的 IP 和端口。
+默认监听 `127.0.0.1`。可指定本机网卡的 IP，或用 `0.0.0.0` 监听全部 IPv4 接口、`"::"` 监听全部 IPv6 接口。服务允许 Docker 和反向代理保留原始 `Host`，包括通过回环转发的请求。服务不依赖 `Host` 防范 DNS 重绑定，仍校验路径、Origin 和 Bearer 令牌。
+
+例如，若 Docker Desktop 能将请求转发到宿主机回环地址，可保留默认监听地址，将 `http.port` 设为 `13256`，重启后在容器中连接 `http://host.docker.internal:13256/mcp`。该域名仅用于客户端连接。
 
 ### YAML 传输设置
 
@@ -750,7 +754,7 @@ ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
 | 找不到连接 | 检查当前配置来源、连接别名、权限开关和 HTTP 可见列表。修改 YAML 后重载，修改环境变量后重启。 |
 | 能连上但查询失败 | 检查 MySQL 8.x 会话、`utf8mb4`、库名大小写、对象是否存在及账号授权。 |
 | 经 SSH 连接时 TLS 报错 | 独立核对 MySQL 证书对应的 CA 和 `TLS_SERVER_NAME`，以及 SSH 主机密钥。 |
-| HTTP 401 / 403 / 404 | 依次核对令牌、Origin、Host、端口和路径。 |
+| HTTP 401 / 403 / 404 | 根据访问日志的 `reason` 排查。401 检查令牌（`auth`），403 检查 `origin`，404 检查端点路径（`path`）或移除查询串（`query`）。 |
 
 ## 环境变量与默认值
 
@@ -772,7 +776,7 @@ ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
 | --- | --- | --- | --- |
 | `MCP_MYSQL_HTTP_TOKEN` | `http.token` | 必填 | 不含空白字符的 Bearer 令牌。 |
 | `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | 必填 | 令牌持有者可见的已配置别名列表。 |
-| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | 数字 IPv4 或 IPv6 地址，含通配地址。请求 `Host` 必须匹配连接实际到达的 IP 和端口。 |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | 监听用的数字 IPv4 或 IPv6 地址，含通配地址。仅控制服务绑定的网络接口。 |
 | `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | 监听端口。 |
 | `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | 以斜杠开头的端点路径，不含查询参数或片段。 |
 | `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | 精确来源列表，如 `https://client.example.com`。默认拒绝带 Origin 的请求。 |
