@@ -49,7 +49,8 @@ func TestMetadataScope(t *testing.T) {
 			t.Errorf("%s: %v", tc.sql, err)
 		}
 	}
-	if _, err := Authorize(base+"TABLE_NAME='items'", "", p); err == nil || !strings.Contains(err.Error(), "METADATA_SCOPE_REQUIRED") {
+	if _, err := Authorize(base+"TABLE_NAME='items'", "", p); err == nil || !strings.Contains(err.Error(), "METADATA_SCOPE_REQUIRED") ||
+		!strings.Contains(err.Error(), "DATABASE()") || !strings.Contains(err.Error(), "string literal") || !strings.Contains(err.Error(), "= ?") {
 		t.Error(err)
 	}
 	if _, err := Authorize(base+"TABLE_SCHEMA = ?", "", p, "outside"); err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") {

@@ -4,11 +4,17 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
-	"github.com/ai-acexy/mcp-mysql/internal/config"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"slices"
 	"time"
+
+	"github.com/ai-acexy/mcp-mysql/internal/config"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
@@ -45,10 +51,28 @@ func (w streamWriter) FlushError() error {
 }
 func (w streamWriter) Flush() { _ = w.FlushError() }
 
+func matchesHTTPHost(r *http.Request, listen netip.AddrPort) bool {
+	host, err := netip.ParseAddrPort(r.Host)
+	if err != nil || host.Port() != listen.Port() {
+		return false
+	}
+	want := listen.Addr().Unmap()
+	if want.IsUnspecified() {
+		// 通配监听时只接受这条 TCP 连接实际到达的本机地址，不信任代理转发头。
+		local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+		if !ok {
+			return false
+		}
+		want = local.AddrPort().Addr().Unmap()
+	}
+	return host.Addr().Unmap() == want
+}
+
 func protected(h *config.HTTP, next http.Handler) http.Handler {
 	slots := make(chan struct{}, maxHTTPRequests)
+	listen, _ := netip.ParseAddrPort(h.Address)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != h.Address || r.URL.Path != h.Path || r.URL.RawQuery != "" {
+		if !matchesHTTPHost(r, listen) || r.URL.Path != h.Path || r.URL.RawQuery != "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -86,10 +110,40 @@ func httpHandler(s *mcp.Server, h *config.HTTP) http.Handler {
 	})
 	return protected(h, handler)
 }
+
+func logHTTPStartup(w io.Writer, addr *net.TCPAddr) {
+	fmt.Fprintf(w, "mysql-mcp: HTTP listening on %s\n", addr)
+	if !addr.IP.IsLoopback() {
+		fmt.Fprintln(w, "mysql-mcp: WARNING: Non-loopback HTTP may expose this service to other hosts. Bearer tokens, SQL and results travel in plaintext. Restrict network access and use TLS or an encrypted tunnel.")
+	}
+}
+
+func listenHTTP(address string, w io.Writer) (*net.TCPListener, error) {
+	addr, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return nil, err
+	}
+	// 显式选择地址族，避免 0.0.0.0 在双栈主机上同时开放 IPv6。
+	network := "tcp6"
+	if addr.Addr().Unmap().Is4() {
+		network = "tcp4"
+	}
+	listener, err := net.ListenTCP(network, net.TCPAddrFromAddrPort(addr))
+	if err != nil {
+		return nil, err
+	}
+	logHTTPStartup(w, listener.Addr().(*net.TCPAddr))
+	return listener, nil
+}
+
 func serveHTTP(ctx context.Context, s *mcp.Server, h *config.HTTP) error {
+	listener, err := listenHTTP(h.Address, os.Stderr)
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{Addr: h.Address, Handler: httpHandler(s, h), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	done := make(chan error, 1)
-	go func() { done <- srv.ListenAndServe() }()
+	go func() { done <- srv.Serve(listener) }()
 	select {
 	case err := <-done:
 		return err

@@ -13,8 +13,8 @@ import (
 type executeInput struct {
 	Profile  string   `json:"profile" jsonschema:"Exact profiles[].name of the requested available environment. Never substitute a database name or another profile."`
 	Revision *int     `json:"revision,omitempty" jsonschema:"Required for writes and DDL. Use the revision from the latest list or reload."`
-	SQL      string   `json:"sql" jsonschema:"One authorized MySQL statement"`
-	Params   []string `json:"params,omitempty" jsonschema:"Optional string values for unquoted ? placeholders in SQL order. Omit for static SQL."`
+	SQL      string   `json:"sql" jsonschema:"One complete MySQL statement. Literal values are allowed."`
+	Params   []string `json:"params,omitempty" jsonschema:"Omit when SQL has no placeholders. Otherwise supply one string per unquoted ? placeholder in SQL order."`
 }
 
 type queryTarget struct {

@@ -158,7 +158,7 @@ func (m *metadataSource) validate(p config.Policy, params []string) *Rejection {
 				return &Rejection{"PERMISSION_DENIED", "The metadata database filter is outside the permitted scope. Stop and check the cached profile databases and spelling."}
 			}
 			if missingScope == nil {
-				missingScope = &Rejection{"METADATA_SCOPE_REQUIRED", "Scope information_schema." + m.table + " in its own SELECT. Add " + col + " = DATABASE() for the default database or bind an authorized name with = ?. Qualify each JOIN source separately and cover every OR branch in WHERE."}
+				missingScope = &Rejection{"METADATA_SCOPE_REQUIRED", "Scope information_schema." + m.table + " in its own SELECT. Filter " + col + " with = DATABASE() for the default database or use an authorized database name as a string literal or a bound value (= ?). Qualify each JOIN source separately and cover every OR branch in WHERE."}
 			}
 		}
 	}

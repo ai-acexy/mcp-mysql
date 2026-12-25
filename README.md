@@ -161,7 +161,7 @@ Profiles with SELECT can [inspect schema metadata](asserts/configuration.md#sche
 
 ## Transports and configuration updates
 
-The default transport is stdio. You can also use [loopback-only Streamable HTTP](asserts/configuration.md#streamable-http) with bearer authentication to expose selected profiles. Clients using the same token share permissions.
+The default transport is stdio. [Streamable HTTP](asserts/configuration.md#streamable-http) listens on `127.0.0.1` by default. Set `http.host` to choose a different IP. Clients using the same Bearer token share permissions. Protect remote connections with TLS or an encrypted tunnel.
 
 After editing YAML, call `reload_database` to add or remove profiles or change database scope and SQL permissions without restarting the MCP server. A successful reload applies valid settings but does not guarantee that every database is reachable; check each profile's status. Changes to environment-based settings or HTTP transport settings require a restart.
 

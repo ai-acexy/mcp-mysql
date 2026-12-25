@@ -598,6 +598,12 @@ databases:
 
 ## 本地服务与令牌认证
 
+监听成功后，服务会向 `stderr` 输出监听 IP 和端口，例如 `mysql-mcp: HTTP listening on 127.0.0.1:8080`。这仅表示 HTTP 端口已监听，数据库连通性可通过 `list_database_profiles` 查看。
+
+**监听非回环地址时，启动日志会额外打印安全警告。** 其他主机可能访问该服务，HTTP 会明文传输 Bearer 令牌、SQL 和结果。请限制网络访问，跨主机时使用提供 TLS 的反向代理或加密隧道。MySQL TLS 只保护到数据库的连接。
+
+要监听指定网卡，可将 `http.host` 设为该网卡的 IP，例如 `192.168.1.10`。使用 `0.0.0.0` 监听全部 IPv4 接口，使用 `"::"` 监听全部 IPv6 接口。客户端请使用服务器的实际 IP 和端口，例如 `http://192.168.1.10:8080/mcp`。使用反向代理时，代理发给 MCP 的 `Host` 必须匹配上游实际连接的 IP 和端口。
+
 ### YAML 传输设置
 
 使用 HTTP 时，在文件顶层与 `databases` 并列添加以下配置。
@@ -766,7 +772,7 @@ ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
 | --- | --- | --- | --- |
 | `MCP_MYSQL_HTTP_TOKEN` | `http.token` | 必填 | 不含空白字符的 Bearer 令牌。 |
 | `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | 必填 | 令牌持有者可见的已配置别名列表。 |
-| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | 仅允许数字回环地址。请求 Host 必须匹配监听地址和端口。 |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | 数字 IPv4 或 IPv6 地址，含通配地址。请求 `Host` 必须匹配连接实际到达的 IP 和端口。 |
 | `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | 监听端口。 |
 | `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | 以斜杠开头的端点路径，不含查询参数或片段。 |
 | `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | 精确来源列表，如 `https://client.example.com`。默认拒绝带 Origin 的请求。 |

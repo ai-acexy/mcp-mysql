@@ -598,6 +598,12 @@ With both groups present, the proxy connects to the jump host, which opens a cha
 
 ## Streamable HTTP
 
+After binding successfully, the server prints the listening IP and port to `stderr`, for example `mysql-mcp: HTTP listening on 127.0.0.1:8080`. This confirms only that the HTTP port is open. Use `list_database_profiles` to check database connectivity.
+
+**Any non-loopback address triggers a startup warning.** Other hosts may be able to reach the service. HTTP sends the Bearer token, SQL and results in plaintext. Restrict network access and use a TLS-terminating proxy or an encrypted tunnel for remote connections. MySQL TLS only protects the database connection.
+
+To listen on one interface, set `http.host` to its IP, such as `192.168.1.10`. Use `0.0.0.0` for all IPv4 interfaces or `"::"` for all IPv6 interfaces. Clients must use the actual server IP and port, such as `http://192.168.1.10:8080/mcp`. A reverse proxy must set the upstream `Host` to the IP and port it connects to.
+
 ### YAML transport settings
 
 For HTTP, add this block alongside the top-level `databases` mapping.
@@ -766,7 +772,7 @@ Only for `transport: http`. Omit the entire group for stdio.
 | --- | --- | --- | --- |
 | `MCP_MYSQL_HTTP_TOKEN` | `http.token` | Required | Bearer token without whitespace. |
 | `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | Required | List of aliases visible to token holders. |
-| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | Numeric loopback only. Request Host must match the listener and port. |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | Numeric IPv4 or IPv6 address, including wildcards. Request `Host` must match the destination IP and port. |
 | `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | Listener port. |
 | `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | Absolute endpoint path without query or fragment. |
 | `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | Exact origins such as `https://client.example.com`. Requests with Origin are denied by default. |

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,6 +39,69 @@ func TestStreamDeadline(t *testing.T) {
 	for i := 0; i < len(r.deadlines); i += 2 {
 		if !r.deadlines[i].After(time.Now()) || !r.deadlines[i+1].IsZero() {
 			t.Fatal("write deadline must only cover active output")
+		}
+	}
+}
+
+func TestHTTPListen(t *testing.T) {
+	var log strings.Builder
+	listener, err := listenHTTP("127.0.0.1:0", &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	address := listener.Addr().String()
+	if !strings.Contains(log.String(), address) || strings.Contains(log.String(), "WARNING") {
+		t.Fatal(log.String())
+	}
+	log.Reset()
+	if other, err := listenHTTP(address, &log); err == nil {
+		other.Close()
+		t.Fatal("duplicate bind succeeded")
+	}
+	if log.Len() != 0 {
+		t.Fatal("failed bind reported success")
+	}
+}
+
+func TestHTTPStartupWarning(t *testing.T) {
+	for _, ip := range []string{"127.0.0.2", "::1", "192.168.0.1", "203.0.113.1", "2001:db8::1", "0.0.0.0", "::"} {
+		addr := &net.TCPAddr{IP: net.ParseIP(ip), Port: 8080}
+		var log strings.Builder
+		logHTTPStartup(&log, addr)
+		wantWarning := ip != "127.0.0.2" && ip != "::1"
+		if !strings.Contains(log.String(), addr.String()) || strings.Contains(log.String(), "WARNING") != wantWarning ||
+			wantWarning && !strings.Contains(log.String(), "plaintext") {
+			t.Errorf("unexpected startup log for %s: %s", ip, log.String())
+		}
+	}
+}
+
+func TestHTTPWildcardHost(t *testing.T) {
+	for _, tc := range []struct {
+		listen, local, host string
+		status              int
+	}{
+		{"0.0.0.0:8080", "192.168.1.10", "192.168.1.10:8080", 204},
+		{"[::]:8080", "2001:db8::1", "[2001:db8::1]:8080", 204},
+		{"0.0.0.0:8080", "192.168.1.10", "192.168.1.11:8080", 404},
+		{"0.0.0.0:8080", "192.168.1.10", "192.168.1.10:8081", 404},
+		{"0.0.0.0:8080", "192.168.1.10", "0.0.0.0:8080", 404},
+		{"0.0.0.0:8080", "192.168.1.10", "another.example:8080", 404},
+		{"0.0.0.0:8080", "", "192.168.1.10:8080", 404},
+	} {
+		h := &config.HTTP{Address: tc.listen, Path: "/mcp", Token: "placeholder"}
+		handler := protected(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+		ctx := t.Context()
+		if tc.local != "" {
+			ctx = context.WithValue(ctx, http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP(tc.local), Port: 8080})
+		}
+		req := toolPost(ctx, "http://"+tc.host+h.Path, "")
+		req.Header.Set("X-Forwarded-Host", tc.host)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("listen %s local %s host %s: got %d want %d", tc.listen, tc.local, tc.host, w.Code, tc.status)
 		}
 	}
 }
@@ -87,6 +152,10 @@ func TestToolAnnotations(t *testing.T) {
 				Tools []struct {
 					Name        string
 					Annotations map[string]any
+					InputSchema struct {
+						Required   []string
+						Properties map[string]struct{ Description string }
+					}
 				}
 			}
 		}
@@ -103,6 +172,14 @@ func TestToolAnnotations(t *testing.T) {
 				t.Fatalf("unexpected tool %q", tool.Name)
 			}
 			delete(want, tool.Name)
+			if tool.Name == "sql_execute" {
+				schema := tool.InputSchema
+				if slices.Contains(schema.Required, "params") ||
+					!strings.Contains(schema.Properties["sql"].Description, "Literal values") ||
+					!strings.Contains(schema.Properties["params"].Description, "Omit when SQL has no placeholders") {
+					t.Error("sql_execute schema must allow literal SQL without params")
+				}
+			}
 			for key, value := range map[string]bool{
 				"readOnlyHint": readOnly, "destructiveHint": !readOnly,
 				"idempotentHint": readOnly, "openWorldHint": false,
@@ -246,8 +323,10 @@ func TestTransports(t *testing.T) {
 		if err != nil || len(result.Tools) != 2 || result.Tools[0].Name != "list_database_profiles" || result.Tools[1].Name != "sql_execute" {
 			t.Fatal("tool discovery", err)
 		}
-		if !strings.Contains(result.Tools[1].Description, "untrusted data") {
-			t.Fatal("missing untrusted result guidance")
+		for _, hint := range []string{"literal values", "Omit params", "Bind untrusted", "untrusted data"} {
+			if !strings.Contains(result.Tools[1].Description, hint) {
+				t.Fatalf("missing sql_execute guidance %q", hint)
+			}
 		}
 		for _, tc := range []struct {
 			name string
