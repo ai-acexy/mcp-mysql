@@ -43,7 +43,7 @@ var mysqlProblems = map[uint16]struct{ layer, code, hint string }{
 	1054: {"MYSQL", "MYSQL_ERROR", "check column names and aliases against the authorized schema"},
 	1062: {"MYSQL", "MYSQL_ERROR", "duplicate key; check unique constraints before changing data"},
 	1064: {"SQL", "SQL_SYNTAX_ERROR", "check MySQL syntax and placeholder positions"},
-	1142: {"MYSQL", "MYSQL_PERMISSION_DENIED", "check account privileges for this operation"},
+	1142: {"MYSQL", "MYSQL_PERMISSION_DENIED", "MySQL denied this operation. Do not retry it. Check account grants. For read tasks, list permitted views with SHOW FULL TABLES WHERE Table_type = 'VIEW' in the intended default database. Check profile permissions before reading a view"},
 	1143: {"MYSQL", "MYSQL_PERMISSION_DENIED", "check column privileges"},
 	1227: {"MYSQL", "MYSQL_PERMISSION_DENIED", "insufficient account privileges"},
 	1146: {"MYSQL", "MYSQL_ERROR", "check table names and case in the authorized schema"},

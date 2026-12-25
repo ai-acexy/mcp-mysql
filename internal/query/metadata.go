@@ -9,12 +9,18 @@ import (
 	ast "vitess.io/vitess/go/vt/sqlparser"
 )
 
-// Exempt only the single metadata source in a top-level SELECT from ordinary table checks.
 type metadataQuery struct {
-	source  *ast.AliasedTableExpr
-	table   ast.TableName
-	where   ast.Expr
-	outside bool
+	known       map[*ast.AliasedTableExpr]bool
+	sources     []metadataSource
+	restriction string
+}
+
+type metadataSource struct {
+	table     string
+	name      string
+	filter    ast.Expr
+	qualified bool
+	outside   bool
 }
 
 // MySQL system identifiers are ASCII. Unicode folding could misclassify a lookalike database.
@@ -27,32 +33,112 @@ func systemName(name string) string {
 	return strings.ToUpper(name)
 }
 
-func metadataSource(stmt ast.Statement) *metadataQuery {
-	s, ok := stmt.(*ast.Select)
-	if !ok || s.With != nil || len(s.From) != 1 {
-		return nil
+// 每个 SELECT 只登记本层来源。子查询由通用遍历单独进入，不能借用外层的范围条件。
+func (q *metadataQuery) collect(s *ast.Select, implicitDual bool) {
+	if s.With != nil {
+		q.restriction = "CTEs are unsupported for metadata."
 	}
-	source, ok := s.From[0].(*ast.AliasedTableExpr)
-	if !ok {
-		return nil
+	if implicitDual {
+		return
 	}
-	t, ok := source.Expr.(ast.TableName)
-	if !ok || systemName(t.Qualifier.String()) != "INFORMATION_SCHEMA" {
-		return nil
-	}
-	m := &metadataQuery{source: source, table: t}
+	var filter ast.Expr
 	if s.Where != nil {
-		m.where = s.Where.Expr
+		filter = s.Where.Expr
 	}
-	return m
+	start := len(q.sources)
+	for _, expr := range s.From {
+		q.collectFrom(expr, filter, len(s.From) > 1)
+	}
+	if len(q.sources)-start > 1 {
+		names := make(map[string]bool)
+		for _, src := range q.sources[start:] {
+			name := systemName(src.name)
+			if name == "" || names[name] {
+				q.restriction = "Use distinct ASCII aliases for metadata tables within each SELECT."
+			}
+			names[name] = true
+		}
+	}
 }
 
-func (m *metadataQuery) validate(p config.Policy, params []string) error {
+func (q *metadataQuery) collectFrom(expr ast.TableExpr, filter ast.Expr, qualified bool) {
+	switch n := expr.(type) {
+	case *ast.JoinTableExpr:
+		left, right := filter, filter
+		if n.Condition != nil && n.Condition.On != nil {
+			on := n.Condition.On
+			if filter != nil {
+				on = &ast.AndExpr{Left: filter, Right: on}
+			}
+			// 外连接保留侧即使不满足 ON 也会返回，不能用 ON 证明其范围。
+			switch n.Join {
+			case ast.NormalJoinType, ast.StraightJoinType:
+				left, right = on, on
+			case ast.LeftJoinType:
+				right = on
+			case ast.RightJoinType:
+				left = on
+			}
+		}
+		q.collectFrom(n.LeftExpr, left, true)
+		q.collectFrom(n.RightExpr, right, true)
+	case *ast.ParenTableExpr:
+		for _, child := range n.Exprs {
+			q.collectFrom(child, filter, qualified || len(n.Exprs) > 1)
+		}
+	case *ast.AliasedTableExpr:
+		if _, ok := n.Expr.(*ast.DerivedTable); ok {
+			return
+		}
+		t, ok := n.Expr.(ast.TableName)
+		if !ok || systemName(t.Qualifier.String()) != "INFORMATION_SCHEMA" || len(n.Columns) != 0 {
+			// CTE 的引用也是表节点，保留更具体的结构提示。
+			if q.restriction == "" {
+				q.restriction = "Do not mix information_schema with other sources."
+			}
+			return
+		}
+		name := n.As.String()
+		if name == "" {
+			name = t.Name.String()
+		}
+		if q.known == nil {
+			q.known = make(map[*ast.AliasedTableExpr]bool)
+		}
+		q.known[n] = true
+		q.sources = append(q.sources, metadataSource{table: systemName(t.Name.String()), name: name, filter: filter, qualified: qualified})
+	default:
+		q.restriction = "This metadata source is unsupported."
+	}
+}
+
+func (q *metadataQuery) validate(p config.Policy, params []string) error {
+	if len(q.sources) == 0 {
+		return nil
+	}
+	var missingScope error
+	for i := range q.sources {
+		if err := q.sources[i].validate(p, params); err != nil {
+			if err.Code != "METADATA_SCOPE_REQUIRED" {
+				return err
+			}
+			if missingScope == nil {
+				missingScope = err
+			}
+		}
+	}
+	if q.restriction != "" {
+		return unsupported(q.restriction + " Split metadata reads into separate scoped SELECTs.")
+	}
+	return missingScope
+}
+
+func (m *metadataSource) validate(p config.Policy, params []string) *Rejection {
 	var columns []string
-	switch systemName(m.table.Name.String()) {
+	switch m.table {
 	case "SCHEMATA":
 		columns = []string{"SCHEMA_NAME"}
-	case "TABLES", "COLUMNS", "STATISTICS", "PARTITIONS", "TABLE_CONSTRAINTS":
+	case "TABLES", "VIEWS", "COLUMNS", "STATISTICS", "PARTITIONS", "TABLE_CONSTRAINTS":
 		columns = []string{"TABLE_SCHEMA"}
 	case "CHECK_CONSTRAINTS":
 		columns = []string{"CONSTRAINT_SCHEMA"}
@@ -61,26 +147,36 @@ func (m *metadataQuery) validate(p config.Policy, params []string) error {
 	case "REFERENTIAL_CONSTRAINTS":
 		columns = []string{"CONSTRAINT_SCHEMA", "UNIQUE_CONSTRAINT_SCHEMA"}
 	default:
-		return denied
+		return &Rejection{"PERMISSION_DENIED", "This information_schema table is not allowed. Stop and report the metadata table restriction."}
 	}
 
+	var missingScope *Rejection
 	for _, col := range columns {
-		if !m.bounded(m.where, col, p, params) {
+		m.outside = false
+		if !m.bounded(m.filter, col, p, params) {
 			if m.outside {
-				return denied
+				return &Rejection{"PERMISSION_DENIED", "The metadata database filter is outside the permitted scope. Stop and check the cached profile databases and spelling."}
 			}
-			return &Rejection{"METADATA_SCOPE_REQUIRED", "Restrict " + col + " to authorized databases using " + col + " = DATABASE(), a string, a bound parameter or IN. Use a single information_schema table."}
+			if missingScope == nil {
+				missingScope = &Rejection{"METADATA_SCOPE_REQUIRED", "Scope information_schema." + m.table + " in its own SELECT. Add " + col + " = DATABASE() for the default database or bind an authorized name with = ?. Qualify each JOIN source separately and cover every OR branch in WHERE."}
+			}
 		}
 	}
-	return nil
+	return missingScope
 }
 
-func scopeColumn(e ast.Expr, col string) bool {
+func (m *metadataSource) scopeColumn(e ast.Expr, col string) bool {
 	c, ok := e.(*ast.ColName)
-	return ok && systemName(c.Name.String()) == col
+	if !ok || systemName(c.Name.String()) != col || !c.Qualifier.Qualifier.IsEmpty() {
+		return false
+	}
+	if c.Qualifier.Name.IsEmpty() {
+		return !m.qualified
+	}
+	return c.Qualifier.Name.String() == m.name
 }
 
-func (m *metadataQuery) allowed(e ast.Expr, p config.Policy, params []string) bool {
+func (m *metadataSource) allowed(e ast.Expr, p config.Policy, params []string) bool {
 	var value string
 	switch x := e.(type) {
 	case *ast.Argument:
@@ -108,19 +204,20 @@ func (m *metadataQuery) allowed(e ast.Expr, p config.Policy, params []string) bo
 }
 
 // One side of AND can establish scope. Every branch of OR must establish it independently.
-func (m *metadataQuery) bounded(e ast.Expr, col string, p config.Policy, params []string) bool {
+func (m *metadataSource) bounded(e ast.Expr, col string, p config.Policy, params []string) bool {
 	switch x := e.(type) {
 	case *ast.AndExpr:
 		return m.bounded(x.Left, col, p, params) || m.bounded(x.Right, col, p, params)
 	case *ast.OrExpr:
-		return m.bounded(x.Left, col, p, params) && m.bounded(x.Right, col, p, params)
+		left := m.bounded(x.Left, col, p, params)
+		return m.bounded(x.Right, col, p, params) && left
 	case *ast.ComparisonExpr:
 		switch x.Operator {
 		case ast.EqualOp:
-			return scopeColumn(x.Left, col) && m.allowed(x.Right, p, params) || scopeColumn(x.Right, col) && m.allowed(x.Left, p, params)
+			return m.scopeColumn(x.Left, col) && m.allowed(x.Right, p, params) || m.scopeColumn(x.Right, col) && m.allowed(x.Left, p, params)
 		case ast.InOp:
 			items, ok := x.Right.(ast.ValTuple)
-			if !ok || len(items) == 0 || !scopeColumn(x.Left, col) {
+			if !ok || len(items) == 0 || !m.scopeColumn(x.Left, col) {
 				return false
 			}
 			for _, item := range items {
@@ -131,7 +228,7 @@ func (m *metadataQuery) bounded(e ast.Expr, col string, p config.Policy, params 
 			return true
 		}
 	case *ast.IsExpr:
-		return col == "REFERENCED_TABLE_SCHEMA" && x.Right == ast.IsNullOp && scopeColumn(x.Left, col)
+		return col == "REFERENCED_TABLE_SCHEMA" && x.Right == ast.IsNullOp && m.scopeColumn(x.Left, col)
 	}
 	return false
 }

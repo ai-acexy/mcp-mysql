@@ -640,7 +640,7 @@ ORDER BY TABLE_NAME
 
 直接读取表数据或执行指定表的命令时仍会检查表级权限。`DESC orders`、`SHOW COLUMNS FROM orders`、`SHOW INDEX FROM orders`、`SHOW CREATE TABLE orders` 均需该表的 SELECT 权限。过滤条件里引用的业务表也会逐表检查。
 
-具有 `SELECT` 权限的连接可直接查询下表中的 `information_schema` 元数据，无需把系统库加入配置。每次使用一张表，按当前连接授权库限定范围。例如，向 `sql_execute` 传入以下语句和 `params: ["purchases"]`。
+具有 `SELECT` 权限的连接可直接查询下表中的 `information_schema` 元数据，无需把系统库加入配置。例如，向 `sql_execute` 传入以下语句和 `params: ["purchases"]`。
 
 ```sql
 SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
@@ -652,12 +652,28 @@ ORDER BY ORDINAL_POSITION
 | 元数据表 | 必须限制的列 |
 | --- | --- |
 | `SCHEMATA` | `SCHEMA_NAME` |
-| `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
+| `TABLES`, `VIEWS`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
 | `CHECK_CONSTRAINTS` | `CONSTRAINT_SCHEMA` |
 | `KEY_COLUMN_USAGE` | `TABLE_SCHEMA`, `REFERENCED_TABLE_SCHEMA` |
 | `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_SCHEMA` |
 
-每个必填列都必须通过 `=` 或 `IN` 限定为授权库，可使用 `DATABASE()`、字符串或 `?` 绑定值。每个 `OR` 分支都要满足范围限制。查询非外键时，`REFERENCED_TABLE_SCHEMA IS NULL` 也有效。此入口不支持 JOIN、子查询、CTE 或 UNION。收到 `METADATA_SCOPE_REQUIRED` 时按提示补充条件，收到 `PERMISSION_DENIED` 时停止。
+每个必填列都必须通过 `=` 或 `IN` 限定为授权库，可使用 `DATABASE()`、字符串或 `?` 绑定值。每个 `OR` 分支都要满足范围限制。查询非外键时，`REFERENCED_TABLE_SCHEMA IS NULL` 也有效。
+
+用 `SHOW FULL TABLES WHERE Table_type = 'VIEW'` 列出默认库中可见的视图。要同时查出视图字段，可以关联两张元数据表。使用不同的 ASCII 别名，分别限定每张表的库名。仅比较两个库名列是否相等无法确定授权范围。
+
+```sql
+SELECT c.TABLE_NAME, c.COLUMN_NAME
+FROM information_schema.COLUMNS AS c
+JOIN information_schema.TABLES AS t
+  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_SCHEMA = DATABASE()
+  AND t.TABLE_TYPE = 'VIEW'
+ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
+```
+
+使用子查询或派生表时，在每层 `SELECT` 内分别限定范围。使用 `LEFT JOIN` 或 `RIGHT JOIN` 时，用 `WHERE` 限定保留侧，因为该连接的 `ON` 条件无法排除保留侧未匹配的行。收到 `METADATA_SCOPE_REQUIRED` 时按提示补充条件。若 CTE、UNION 或混合查询业务表与元数据导致 `SQL_UNSUPPORTED`，可拆成各自满足授权要求的查询。收到 `PERMISSION_DENIED` 时停止。
+
+要查视图定义，可用相同的库名条件查询 `information_schema.VIEWS`。MySQL 要求 `SHOW VIEW` 权限。MCP 允许读取全部字段，包括 `VIEW_DEFINITION` 和 `DEFINER`。即使配置了表规则，这些字段也可能揭示 SQL、跨库引用和账号名，请相应限制 MySQL 账号权限。若 MySQL 返回 1142，停止重试该操作。读取数据时可检查可见视图是否满足需求，并核对连接是否允许读取该视图。列出视图不会授予数据访问权限。
 
 ## 查询语句与返回结果
 

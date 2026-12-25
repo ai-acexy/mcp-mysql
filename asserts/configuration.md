@@ -640,7 +640,7 @@ ORDER BY TABLE_NAME
 
 Table groups still control direct data access and statements targeting one table such as `DESC orders`, `SHOW COLUMNS FROM orders`, `SHOW INDEX FROM orders` and `SHOW CREATE TABLE orders`. Each requires SELECT on that table. Table rules also apply to business tables referenced inside filters.
 
-Profiles with `SELECT` permission can inspect the following `information_schema` tables without adding a system database to the configuration. Query one table at a time. For example, pass this statement and `params: ["purchases"]` to `sql_execute`.
+Profiles with `SELECT` permission can inspect the following `information_schema` tables without adding a system database to the configuration. For example, pass this statement and `params: ["purchases"]` to `sql_execute`.
 
 ```sql
 SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
@@ -652,12 +652,28 @@ ORDER BY ORDINAL_POSITION
 | Metadata table | Required filters |
 | --- | --- |
 | `SCHEMATA` | `SCHEMA_NAME` |
-| `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
+| `TABLES`, `VIEWS`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
 | `CHECK_CONSTRAINTS` | `CONSTRAINT_SCHEMA` |
 | `KEY_COLUMN_USAGE` | `TABLE_SCHEMA`, `REFERENCED_TABLE_SCHEMA` |
 | `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_SCHEMA` |
 
-Restrict each required column with `=` or `IN` using `DATABASE()`, authorized string literals or bound `?` values. Every `OR` branch must be scoped. For non-foreign keys, `REFERENCED_TABLE_SCHEMA IS NULL` is also valid. Metadata queries exclude joins, subqueries, CTEs and unions. Follow `METADATA_SCOPE_REQUIRED` to supply missing filters. Stop on `PERMISSION_DENIED`.
+Restrict each required column with `=` or `IN` using `DATABASE()`, authorized string literals or bound `?` values. Every `OR` branch must be scoped. For non-foreign keys, `REFERENCED_TABLE_SCHEMA IS NULL` is also valid.
+
+To list visible views in the default database, use `SHOW FULL TABLES WHERE Table_type = 'VIEW'`. To find their columns, scope both sources in a join. Use distinct ASCII aliases and qualify each filter. A comparison between two schema columns alone cannot establish scope.
+
+```sql
+SELECT c.TABLE_NAME, c.COLUMN_NAME
+FROM information_schema.COLUMNS AS c
+JOIN information_schema.TABLES AS t
+  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_SCHEMA = DATABASE()
+  AND t.TABLE_TYPE = 'VIEW'
+ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
+```
+
+In subqueries, including derived tables, apply the required filters inside each `SELECT`. For a `LEFT JOIN` or `RIGHT JOIN`, use `WHERE` to scope the preserved side. Its own `ON` clause cannot filter out unmatched rows. For `METADATA_SCOPE_REQUIRED`, add the indicated filter. For `SQL_UNSUPPORTED` involving CTEs, unions or mixed metadata and business tables, split the reads into separately authorized statements. Stop on `PERMISSION_DENIED`.
+
+For view definitions, query `information_schema.VIEWS` with the same database filter. MySQL requires `SHOW VIEW`. MCP allows all columns, including `VIEW_DEFINITION` and `DEFINER`. These can reveal SQL, references to other databases and account names even with table rules. Limit the MySQL account's grants accordingly. If MySQL returns 1142, stop retrying that operation. For a read task, check whether a visible view meets the request and whether the profile permits reading it. Listing a view grants no access to its data.
 
 ## SQL and results
 

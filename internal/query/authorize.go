@@ -100,7 +100,10 @@ func Authorize(sql, modes string, p config.Policy, params ...string) (Plan, erro
 	if markers != len(params) {
 		return invalidPlan, &Rejection{"INVALID_PARAMS", "Supply one string parameter per placeholder in SQL order."}
 	}
-	a.metadata = metadataSource(stmt)
+	switch stmt.(type) {
+	case *ast.Select, *ast.Union:
+		a.metadata = &metadataQuery{}
+	}
 	if err := a.statement(stmt); err != nil {
 		return invalidPlan, err
 	}
@@ -198,6 +201,19 @@ func (a *authorization) schema(db string) error {
 }
 
 func (a *authorization) visit(node ast.SQLNode) (bool, error) {
+	if a.metadata != nil {
+		switch n := node.(type) {
+		case *ast.Select:
+			a.metadata.collect(n, a.implicitDual(n))
+		case *ast.Union:
+			a.metadata.restriction = "UNION is unsupported for metadata."
+		case *ast.AliasedTableExpr:
+			// 仅跳过已登记的元数据表节点，表达式、子查询和其他来源继续正常授权。
+			if a.metadata.known[n] {
+				return false, nil
+			}
+		}
+	}
 	if len(a.policy.TablePermissions) > 0 {
 		if done, err := a.tableNode(node); done || err != nil {
 			return false, err
@@ -231,18 +247,9 @@ func (a *authorization) visit(node ast.SQLNode) (bool, error) {
 			return false, denied
 		}
 		a.need.Select = true
-	case *ast.Subquery, *ast.DerivedTable:
-		if a.metadata != nil {
-			return false, denied
-		}
 	case *ast.JoinTableExpr:
 		if a.plan == Write {
 			a.need.Select = true
-		}
-	case *ast.AliasedTableExpr:
-		// Only the sole top-level metadata source gets special handling. Still visit columns and filters.
-		if a.metadata != nil && n == a.metadata.source {
-			return false, nil
 		}
 	case ast.TableName:
 		// Vitess uses TableName for table references, column qualifiers and wildcards.
@@ -270,7 +277,7 @@ func (a *authorization) visit(node ast.SQLNode) (bool, error) {
 				}
 			}
 		}
-	case *ast.JSONTableExpr, *ast.ParenTableExpr, *ast.ValuesStatement:
+	case *ast.AliasedTableExpr, *ast.DerivedTable, *ast.JSONTableExpr, *ast.ParenTableExpr, *ast.ValuesStatement:
 		// 已知的容器节点，继续检查所有子节点。
 	case ast.TableExpr, ast.TableStatement, ast.SimpleTableExpr:
 		return false, unsupported("Unsupported table source.")
