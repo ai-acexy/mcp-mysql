@@ -183,15 +183,21 @@ func (a *authorization) scoped(with *ast.With, body ast.SQLNode) error {
 	return ast.Walk(a.visit, body)
 }
 
+// Vitess 给无 FROM 的查询补出 DUAL。存在同名的引号引用时保守地按真实表处理。
+func (a *authorization) implicitDual(s *ast.Select) bool {
+	if a.quotedDual || len(s.From) != 1 {
+		return false
+	}
+	src, ok := s.From[0].(*ast.AliasedTableExpr)
+	return ok && src.As.IsEmpty() && src.Expr == ast.NewTableName("dual")
+}
+
 func (a *authorization) tableNode(node ast.SQLNode) (bool, error) {
 	read := config.Permissions{Select: true}
 	switch n := node.(type) {
 	case *ast.Select:
-		// 仅移除无 FROM 的占位来源或 MySQL 的 FROM DUAL。若语句含同名引用则保守地逐表检查。
-		if !a.quotedDual && len(n.From) == 1 {
-			if src, ok := n.From[0].(*ast.AliasedTableExpr); ok && src.As.IsEmpty() && src.Expr == ast.NewTableName("dual") {
-				n.From = nil
-			}
+		if a.implicitDual(n) {
+			n.From = nil
 		}
 		if n.With != nil {
 			body := *n
@@ -217,7 +223,7 @@ func (a *authorization) tableNode(node ast.SQLNode) (bool, error) {
 			return true, a.scoped(n.With, &body)
 		}
 	case *ast.AliasedTableExpr:
-		if n == a.writeOnly || a.metadata != nil && n == a.metadata.source {
+		if n == a.writeOnly {
 			return false, nil
 		}
 		switch t := n.Expr.(type) {

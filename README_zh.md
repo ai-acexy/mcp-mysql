@@ -160,7 +160,7 @@ Start with read-only access. Ask for missing connection details, then list autho
 
 ## 运行方式与配置更新
 
-默认使用 stdio。也可使用[仅监听回环地址的 Streamable HTTP](asserts/configuration.zh-CN.md#本地服务与令牌认证)，通过 Bearer 令牌开放指定连接。同一令牌的持有者共享权限。
+默认使用 stdio。启用 [Streamable HTTP](asserts/configuration.zh-CN.md#本地服务与令牌认证) 后默认监听 `127.0.0.1`，可通过 `http.host` 指定其他 IP。同一 Bearer 令牌的持有者共享权限。跨主机访问时请使用 TLS 或加密隧道。
 
 修改 YAML 后调用 `reload_database`，即可在不重启 MCP 服务的情况下增删连接或调整数据库范围和 SQL 权限。重载成功表示有效配置已生效，不保证每个数据库都能连通，请查看各连接的状态。环境变量直配和 HTTP 传输设置变更需要重启服务。
 

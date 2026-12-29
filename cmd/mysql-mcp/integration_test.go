@@ -185,9 +185,40 @@ func TestLocalMySQL(t *testing.T) {
 	expect("reader", columns, "label", a)
 	expect("both", columns, "label", b)
 	expect("single", "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='items'", "items")
+	const viewColumns = "SELECT table_name,group_concat(column_name) FROM information_schema.columns WHERE table_schema=? AND table_name IN (SELECT table_name FROM information_schema.tables WHERE table_schema=? AND table_type='VIEW') GROUP BY table_name LIMIT 12"
+	var found result
+	if json.Unmarshal([]byte(call("single", viewColumns, false, a, a)), &found) != nil || len(found.Rows) != 1 || len(found.Rows[0]) != 2 || found.Rows[0][0] != "labels" || found.Rows[0][1] != "label" {
+		t.Fatal("unexpected view or column list")
+	}
+	const viewJoin = "SELECT c.column_name FROM information_schema.columns c JOIN information_schema.views v ON c.table_name=v.table_name AND v.table_schema=? WHERE c.table_schema=?"
+	expect("single", viewJoin, "label", a, a)
+	expect("single", "SELECT table_name FROM information_schema.views WHERE table_schema=? AND view_definition IS NOT NULL AND definer IS NOT NULL AND security_type='DEFINER'", "labels", a)
+	expect("single", "SELECT d.table_name FROM (SELECT table_name FROM information_schema.views WHERE table_schema=?) d", "labels", a)
+	for _, stmt := range []string{viewColumns, viewJoin} {
+		for _, args := range [][]string{{a, b}, {b, a}} {
+			if msg := call("single", stmt, true, args...); !strings.Contains(msg, "PERMISSION_DENIED") || strings.Contains(msg, b) {
+				t.Fatal("metadata source outside profile not rejected safely")
+			}
+		}
+	}
+	const unscoped = "SELECT * FROM information_schema.columns c JOIN information_schema.views v ON c.table_name=v.table_name WHERE c.table_schema=?"
+	if msg := call("single", unscoped, true, a); !strings.Contains(msg, "METADATA_SCOPE_REQUIRED") || !strings.Contains(msg, "VIEWS") || !strings.Contains(msg, "TABLE_SCHEMA") {
+		t.Fatal("missing metadata filter guidance")
+	}
+	if msg := call("reader", "SELECT * FROM "+b+".items", true); !strings.Contains(msg, "MYSQL_PERMISSION_DENIED") || !strings.Contains(msg, "1142") || !strings.Contains(msg, "SHOW FULL TABLES") {
+		t.Fatal("missing MySQL permission guidance")
+	}
+	expect("reader", "SHOW FULL TABLES WHERE Table_type = 'VIEW'", "labels")
+	expect("reader", "SELECT c.COLUMN_NAME FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME WHERE c.TABLE_SCHEMA=DATABASE() AND t.TABLE_SCHEMA=DATABASE() AND t.TABLE_TYPE='VIEW'", "label")
+	expect("reader", "SELECT label FROM labels", b)
+	if msg := call("single", "WITH v AS (SELECT * FROM information_schema.views WHERE table_schema=DATABASE()) SELECT * FROM v", true); !strings.Contains(msg, "SQL_UNSUPPORTED") || !strings.Contains(msg, "CTE") || !strings.Contains(msg, "Split") {
+		t.Fatal("missing metadata compatibility guidance")
+	}
+	t.Log("view enumeration, definitions, nested scopes, joins and MySQL permission guidance passed")
 	for _, spec := range []struct{ table, filter string }{
 		{"SCHEMATA", "SCHEMA_NAME=?"},
 		{"TABLES", "TABLE_SCHEMA=?"},
+		{"VIEWS", "TABLE_SCHEMA=?"},
 		{"COLUMNS", "TABLE_SCHEMA=?"},
 		{"STATISTICS", "TABLE_SCHEMA=?"},
 		{"TABLE_CONSTRAINTS", "TABLE_SCHEMA=?"},
@@ -723,6 +754,7 @@ func testLocalTables(t *testing.T, admin *sql.DB, port, user, password, a, b str
 	discover("SHOW TABLE STATUS FROM "+b, "policy_items")
 	discover(meta, "label", b, "policy_items")
 	discover("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema=DATABASE()", "sink")
+	discover("SELECT c.column_name FROM information_schema.columns c JOIN information_schema.views v ON c.table_name=v.table_name WHERE c.table_schema=? AND v.table_schema=?", "label", a, a)
 	exec("SELECT TABLE_NAME FROM information_schema.tables", "METADATA_SCOPE_REQUIRED")
 	exec("SELECT TABLE_NAME FROM information_schema.tables WHERE table_schema=?", "PERMISSION_DENIED", "outside")
 	exec("SHOW TABLES FROM outside", "PERMISSION_DENIED")

@@ -598,6 +598,16 @@ databases:
 
 ## 本地服务与令牌认证
 
+监听成功后，服务会向 `stderr` 输出监听 IP 和端口，例如 `mysql-mcp: HTTP listening on 127.0.0.1:8080`。这仅表示 HTTP 端口已监听，数据库连通性可通过 `list_database_profiles` 查看。
+
+HTTP 请求处理结束时，服务默认向 `stderr` 写一行访问日志，包括时间、直连对端地址、方法、端点、HTTP 状态码、耗时和处理原因。未匹配的路径显示为 `<unmatched>`。日志不记录请求头、查询串、SQL、参数或结果。代理转发时看到的是代理地址。`reason=mcp` 表示请求已交给 MCP，HTTP 200 仍可能包含工具错误。stdio 模式不输出这些日志。
+
+**监听非回环地址时，启动日志会额外打印安全警告。** 其他主机可能访问该服务，HTTP 会明文传输 Bearer 令牌、SQL 和结果。请限制网络访问，跨主机时使用提供 TLS 的反向代理或加密隧道。MySQL TLS 只保护到数据库的连接。
+
+默认监听 `127.0.0.1`。可指定本机网卡的 IP，或用 `0.0.0.0` 监听全部 IPv4 接口、`"::"` 监听全部 IPv6 接口。服务允许 Docker 和反向代理保留原始 `Host`，包括通过回环转发的请求。服务不依赖 `Host` 防范 DNS 重绑定，仍校验路径、Origin 和 Bearer 令牌。
+
+例如，若 Docker Desktop 能将请求转发到宿主机回环地址，可保留默认监听地址，将 `http.port` 设为 `13256`，重启后在容器中连接 `http://host.docker.internal:13256/mcp`。该域名仅用于客户端连接。
+
 ### YAML 传输设置
 
 使用 HTTP 时，在文件顶层与 `databases` 并列添加以下配置。
@@ -640,7 +650,7 @@ ORDER BY TABLE_NAME
 
 直接读取表数据或执行指定表的命令时仍会检查表级权限。`DESC orders`、`SHOW COLUMNS FROM orders`、`SHOW INDEX FROM orders`、`SHOW CREATE TABLE orders` 均需该表的 SELECT 权限。过滤条件里引用的业务表也会逐表检查。
 
-具有 `SELECT` 权限的连接可直接查询下表中的 `information_schema` 元数据，无需把系统库加入配置。每次使用一张表，按当前连接授权库限定范围。例如，向 `sql_execute` 传入以下语句和 `params: ["purchases"]`。
+具有 `SELECT` 权限的连接可直接查询下表中的 `information_schema` 元数据，无需把系统库加入配置。例如，向 `sql_execute` 传入以下语句和 `params: ["purchases"]`。
 
 ```sql
 SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
@@ -652,12 +662,28 @@ ORDER BY ORDINAL_POSITION
 | 元数据表 | 必须限制的列 |
 | --- | --- |
 | `SCHEMATA` | `SCHEMA_NAME` |
-| `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
+| `TABLES`, `VIEWS`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
 | `CHECK_CONSTRAINTS` | `CONSTRAINT_SCHEMA` |
 | `KEY_COLUMN_USAGE` | `TABLE_SCHEMA`, `REFERENCED_TABLE_SCHEMA` |
 | `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_SCHEMA` |
 
-每个必填列都必须通过 `=` 或 `IN` 限定为授权库，可使用 `DATABASE()`、字符串或 `?` 绑定值。每个 `OR` 分支都要满足范围限制。查询非外键时，`REFERENCED_TABLE_SCHEMA IS NULL` 也有效。此入口不支持 JOIN、子查询、CTE 或 UNION。收到 `METADATA_SCOPE_REQUIRED` 时按提示补充条件，收到 `PERMISSION_DENIED` 时停止。
+每个必填列都必须通过 `=` 或 `IN` 限定为授权库，可使用 `DATABASE()`、字符串或 `?` 绑定值。每个 `OR` 分支都要满足范围限制。查询非外键时，`REFERENCED_TABLE_SCHEMA IS NULL` 也有效。
+
+用 `SHOW FULL TABLES WHERE Table_type = 'VIEW'` 列出默认库中可见的视图。要同时查出视图字段，可以关联两张元数据表。使用不同的 ASCII 别名，分别限定每张表的库名。仅比较两个库名列是否相等无法确定授权范围。
+
+```sql
+SELECT c.TABLE_NAME, c.COLUMN_NAME
+FROM information_schema.COLUMNS AS c
+JOIN information_schema.TABLES AS t
+  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_SCHEMA = DATABASE()
+  AND t.TABLE_TYPE = 'VIEW'
+ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
+```
+
+使用子查询或派生表时，在每层 `SELECT` 内分别限定范围。使用 `LEFT JOIN` 或 `RIGHT JOIN` 时，用 `WHERE` 限定保留侧，因为该连接的 `ON` 条件无法排除保留侧未匹配的行。收到 `METADATA_SCOPE_REQUIRED` 时按提示补充条件。若 CTE、UNION 或混合查询业务表与元数据导致 `SQL_UNSUPPORTED`，可拆成各自满足授权要求的查询。收到 `PERMISSION_DENIED` 时停止。
+
+要查视图定义，可用相同的库名条件查询 `information_schema.VIEWS`。MySQL 要求 `SHOW VIEW` 权限。MCP 允许读取全部字段，包括 `VIEW_DEFINITION` 和 `DEFINER`。即使配置了表规则，这些字段也可能揭示 SQL、跨库引用和账号名，请相应限制 MySQL 账号权限。若 MySQL 返回 1142，停止重试该操作。读取数据时可检查可见视图是否满足需求，并核对连接是否允许读取该视图。列出视图不会授予数据访问权限。
 
 ## 查询语句与返回结果
 
@@ -728,7 +754,7 @@ ORDER BY ORDINAL_POSITION
 | 找不到连接 | 检查当前配置来源、连接别名、权限开关和 HTTP 可见列表。修改 YAML 后重载，修改环境变量后重启。 |
 | 能连上但查询失败 | 检查 MySQL 8.x 会话、`utf8mb4`、库名大小写、对象是否存在及账号授权。 |
 | 经 SSH 连接时 TLS 报错 | 独立核对 MySQL 证书对应的 CA 和 `TLS_SERVER_NAME`，以及 SSH 主机密钥。 |
-| HTTP 401 / 403 / 404 | 依次核对令牌、Origin、Host、端口和路径。 |
+| HTTP 401 / 403 / 404 | 根据访问日志的 `reason` 排查。401 检查令牌（`auth`），403 检查 `origin`，404 检查端点路径（`path`）或移除查询串（`query`）。 |
 
 ## 环境变量与默认值
 
@@ -750,7 +776,7 @@ ORDER BY ORDINAL_POSITION
 | --- | --- | --- | --- |
 | `MCP_MYSQL_HTTP_TOKEN` | `http.token` | 必填 | 不含空白字符的 Bearer 令牌。 |
 | `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | 必填 | 令牌持有者可见的已配置别名列表。 |
-| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | 仅允许数字回环地址。请求 Host 必须匹配监听地址和端口。 |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | 监听用的数字 IPv4 或 IPv6 地址，含通配地址。仅控制服务绑定的网络接口。 |
 | `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | 监听端口。 |
 | `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | 以斜杠开头的端点路径，不含查询参数或片段。 |
 | `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | 精确来源列表，如 `https://client.example.com`。默认拒绝带 Origin 的请求。 |

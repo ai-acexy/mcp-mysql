@@ -264,8 +264,11 @@ func parseSettings(values map[string]string, rules map[string]TablePermissions) 
 	if transport == "http" {
 		host, port := r.get("HTTP_HOST", "127.0.0.1"), r.number("HTTP_PORT", 8080)
 		h := &HTTP{Address: net.JoinHostPort(host, strconv.Itoa(port)), Path: r.get("HTTP_PATH", "/mcp"), Token: r.get("HTTP_TOKEN", "")}
-		if !net.ParseIP(host).IsLoopback() || port > 65535 || !strings.HasPrefix(h.Path, "/") || strings.ContainsAny(h.Path, "?#%\\ \t\n\r") || strings.Contains(h.Path, "..") || strings.Contains(h.Path, "//") {
-			return Config{}, errors.New("invalid HTTP loopback endpoint")
+		if net.ParseIP(host) == nil {
+			r.invalid("HTTP_HOST")
+		}
+		if port > 65535 || !strings.HasPrefix(h.Path, "/") || strings.ContainsAny(h.Path, "?#%\\ \t\n\r") || strings.Contains(h.Path, "..") || strings.Contains(h.Path, "//") {
+			return Config{}, errors.New("invalid HTTP endpoint")
 		}
 		if h.Token == "" || strings.ContainsAny(h.Token, " \t\n\r") {
 			r.invalid("HTTP_TOKEN")

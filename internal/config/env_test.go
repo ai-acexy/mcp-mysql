@@ -27,7 +27,7 @@ func TestEnvironment(t *testing.T) {
 		t.Fatal("defaults")
 	}
 	cfg, err = read(append(base, "MCP_MYSQL_PROD_DEFAULT_DATABASE=users", "MCP_MYSQL_PROD_ALLOW_INSERT=true", "MCP_MYSQL_TRANSPORT=http", "MCP_MYSQL_HTTP_TOKEN=placeholder", "MCP_MYSQL_HTTP_PROFILES=prod"))
-	if err != nil || cfg.HTTP == nil || cfg.Profiles["prod"].Database != "users" || !cfg.Profiles["prod"].Allow.Insert {
+	if err != nil || cfg.HTTP == nil || cfg.HTTP.Address != "127.0.0.1:8080" || cfg.Profiles["prod"].Database != "users" || !cfg.Profiles["prod"].Allow.Insert {
 		t.Fatal("HTTP profile", err)
 	}
 	for _, kv := range []string{"CONFIG=/ignored.json", "PROD_DEFAULT_DATABASE=outside", "PROD_ALLOW_SELECT=false", "PROD_ALLOW_UPDATE=1", "PROD_ALLOW_UPDTE=true", "PROD_ALLOW_DDL=", "PROD_PROXY_HOST=localhost", "TRANSPORT=http", "HTTP_TOKEN=placeholder", "PROD_DATABASE=mysql", "PROD_DATABASE=orders,,users", "PROD_DATABASE=*", "PROD_DATABASE=orders,orders", "PROFILES=prod,prod"} {
@@ -36,6 +36,30 @@ func TestEnvironment(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPHost(t *testing.T) {
+	base := []string{
+		"MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_DATABASE=orders", "MCP_MYSQL_DEV_HOST=db.invalid",
+		"MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_PASSWORD=placeholder", "MCP_MYSQL_TRANSPORT=http",
+		"MCP_MYSQL_HTTP_TOKEN=placeholder", "MCP_MYSQL_HTTP_PROFILES=dev",
+	}
+	for host, want := range map[string]string{
+		"192.168.1.10": "192.168.1.10:8080", "203.0.113.1": "203.0.113.1:8080",
+		"0.0.0.0": "0.0.0.0:8080", "::": "[::]:8080", "::1": "[::1]:8080",
+		"2001:db8::1": "[2001:db8::1]:8080",
+	} {
+		cfg, err := read(append(base, "MCP_MYSQL_HTTP_HOST="+host))
+		if err != nil || cfg.HTTP == nil || cfg.HTTP.Address != want {
+			t.Errorf("host %q: expected %s, error %v", host, want, err)
+		}
+	}
+	for _, host := range []string{"", "localhost", "db.invalid", "192.168.0.1:80", "999.0.0.1", "*"} {
+		if _, err := read(append(base, "MCP_MYSQL_HTTP_HOST="+host)); err == nil {
+			t.Errorf("accepted invalid host %q", host)
+		}
+	}
+}
+
 func TestAliasCollision(t *testing.T) {
 	for _, suffix := range []string{"_ssh", "_proxy", "_default"} {
 		for _, names := range []string{"dev,dev" + suffix, "dev" + suffix + ",dev"} {

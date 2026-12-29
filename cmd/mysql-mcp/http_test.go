@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +30,7 @@ func (r *deadlineRecorder) SetWriteDeadline(d time.Time) error {
 }
 func TestStreamDeadline(t *testing.T) {
 	r := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
-	w := streamWriter{r}
+	w := streamWriter{ResponseWriter: r}
 	w.WriteHeader(200)
 	w.Write([]byte("event"))
 	w.Flush()
@@ -41,16 +44,115 @@ func TestStreamDeadline(t *testing.T) {
 	}
 }
 
+func TestHTTPListen(t *testing.T) {
+	var log strings.Builder
+	listener, err := listenHTTP("127.0.0.1:0", &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	address := listener.Addr().String()
+	if !strings.Contains(log.String(), address) || strings.Contains(log.String(), "WARNING") {
+		t.Fatal(log.String())
+	}
+	log.Reset()
+	if other, err := listenHTTP(address, &log); err == nil {
+		other.Close()
+		t.Fatal("duplicate bind succeeded")
+	}
+	if log.Len() != 0 {
+		t.Fatal("failed bind reported success")
+	}
+}
+
+func TestHTTPStartupWarning(t *testing.T) {
+	for _, ip := range []string{"127.0.0.2", "::1", "192.168.0.1", "203.0.113.1", "2001:db8::1", "0.0.0.0", "::"} {
+		addr := &net.TCPAddr{IP: net.ParseIP(ip), Port: 8080}
+		var log strings.Builder
+		logHTTPStartup(&log, addr)
+		wantWarning := ip != "127.0.0.2" && ip != "::1"
+		if !strings.Contains(log.String(), addr.String()) || strings.Contains(log.String(), "WARNING") != wantWarning ||
+			wantWarning && !strings.Contains(log.String(), "plaintext") {
+			t.Errorf("unexpected startup log for %s: %s", ip, log.String())
+		}
+	}
+}
+
+func TestHTTPForwardedHost(t *testing.T) {
+	// 通过真实回环连接发送 Docker 或反向代理保留的 Host，覆盖 SDK 自身的处理。
+	ts := httptest.NewUnstartedServer(nil)
+	h := &config.HTTP{Address: ts.Listener.Addr().String(), Path: "/mcp", Token: "placeholder"}
+	ts.Config.Handler = httpHandler(newServer(&databaseRuntime{}), h)
+	ts.Start()
+	defer ts.Close()
+	const body = `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	for _, host := range []string{"host.docker.internal:13256", "proxy.example", "proxy.example:443", "[::1]:8080"} {
+		req := toolPost(t.Context(), ts.URL+h.Path, body)
+		req.Host = host
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(data), "sql_execute") {
+			t.Errorf("Host %s: tools/list returned %d, error %v", host, resp.StatusCode, err)
+		}
+	}
+}
+
+func TestHTTPAccessLog(t *testing.T) {
+	h := &config.HTTP{Address: "0.0.0.0:13256", Path: "/mcp", Token: "private-token"}
+	var output strings.Builder
+	handler := protected(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		io.WriteString(w, "private-result")
+	}), &output)
+	for _, tc := range []struct {
+		path, token, origin, reason string
+		status                      int
+	}{
+		{"/mcp", h.Token, "", "mcp", 200},
+		{"/mcp", "private-invalid", "", "auth", 401},
+		{"/mcp", h.Token, "https://private-origin.example", "origin", 403},
+		{"/private-path", h.Token, "", "path", 404},
+		{"/mcp?token=private-query", h.Token, "", "query", 404},
+	} {
+		output.Reset()
+		req := httptest.NewRequest("POST", "http://host.docker.internal:13256"+tc.path, strings.NewReader("private-sql"))
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("X-Forwarded-For", "private-forwarded")
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		line := output.String()
+		if w.Code != tc.status || strings.Count(line, "\n") != 1 || strings.Contains(line, "private-") {
+			t.Fatalf("unexpected response or log disclosure for %s", tc.reason)
+		}
+		for _, field := range []string{req.RemoteAddr, `method="POST"`, "status=" + strconv.Itoa(tc.status), "duration=", "reason=" + tc.reason} {
+			if !strings.Contains(line, field) {
+				t.Errorf("%s: missing %s", tc.reason, field)
+			}
+		}
+	}
+}
+
 func TestHTTPBoundary(t *testing.T) {
 	h := &config.HTTP{Address: "127.0.0.1:8080", Path: "/mcp", Token: "placeholder"}
-	handler := protected(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	var output strings.Builder
+	handler := protected(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }), &output)
 	for _, tc := range []struct {
 		host, token, origin string
 		code                int
 	}{
 		{h.Address, "", "", 401}, {h.Address, "Bearer placeholder", "https://invalid.example", 403},
-		{"another.example", "Bearer placeholder", "", 404}, {h.Address, "Bearer placeholder", "", 204},
+		{"host.docker.internal:13256", "", "", 401},
+		{"host.docker.internal:13256", "Bearer placeholder", "https://invalid.example", 403},
+		{"host.docker.internal:13256", "Bearer placeholder", "", 204}, {h.Address, "Bearer placeholder", "", 204},
 	} {
+		output.Reset()
 		req := httptest.NewRequest("POST", "http://"+tc.host+h.Path, nil)
 		req.Header.Set("Authorization", tc.token)
 		if tc.origin != "" {
@@ -60,6 +162,9 @@ func TestHTTPBoundary(t *testing.T) {
 		handler.ServeHTTP(w, req)
 		if w.Code != tc.code {
 			t.Errorf("got %d want %d", w.Code, tc.code)
+		}
+		if strings.Contains(output.String(), "reason=host") || tc.code == 204 && !strings.Contains(output.String(), "reason=mcp") {
+			t.Error("unexpected access log reason for", tc.host)
 		}
 	}
 }
@@ -87,6 +192,10 @@ func TestToolAnnotations(t *testing.T) {
 				Tools []struct {
 					Name        string
 					Annotations map[string]any
+					InputSchema struct {
+						Required   []string
+						Properties map[string]struct{ Description string }
+					}
 				}
 			}
 		}
@@ -103,6 +212,14 @@ func TestToolAnnotations(t *testing.T) {
 				t.Fatalf("unexpected tool %q", tool.Name)
 			}
 			delete(want, tool.Name)
+			if tool.Name == "sql_execute" {
+				schema := tool.InputSchema
+				if slices.Contains(schema.Required, "params") ||
+					!strings.Contains(schema.Properties["sql"].Description, "Literal values") ||
+					!strings.Contains(schema.Properties["params"].Description, "Omit when SQL has no placeholders") {
+					t.Error("sql_execute schema must allow literal SQL without params")
+				}
+			}
 			for key, value := range map[string]bool{
 				"readOnlyHint": readOnly, "destructiveHint": !readOnly,
 				"idempotentHint": readOnly, "openWorldHint": false,
@@ -246,8 +363,10 @@ func TestTransports(t *testing.T) {
 		if err != nil || len(result.Tools) != 2 || result.Tools[0].Name != "list_database_profiles" || result.Tools[1].Name != "sql_execute" {
 			t.Fatal("tool discovery", err)
 		}
-		if !strings.Contains(result.Tools[1].Description, "untrusted data") {
-			t.Fatal("missing untrusted result guidance")
+		for _, hint := range []string{"literal values", "Omit params", "Bind untrusted", "untrusted data"} {
+			if !strings.Contains(result.Tools[1].Description, hint) {
+				t.Fatalf("missing sql_execute guidance %q", hint)
+			}
 		}
 		for _, tc := range []struct {
 			name string
@@ -277,8 +396,13 @@ func TestTransports(t *testing.T) {
 		}
 	}
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStdioChild$")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	cmd.Env = []string{"MCP_TEST_CHILD=1", "MCP_MYSQL_PROFILES=dev", "MCP_MYSQL_DEV_HOST=db.invalid", "MCP_MYSQL_DEV_USER=reader", "MCP_MYSQL_DEV_DATABASE=orders,users", "MCP_MYSQL_DEV_PASSWORD=placeholder"}
 	check(&mcp.CommandTransport{Command: cmd})
+	if strings.Contains(stderr.String(), "mysql-mcp: HTTP") {
+		t.Fatal("HTTP logs in stdio mode")
+	}
 	server := newServer(&databaseRuntime{revision: 1, spec: config.Config{Profiles: map[string]config.Profile{"dev": {Policy: config.Policy{Database: "orders", Databases: []string{"orders"}, Allow: config.Permissions{Select: true}}}}}})
 	ts := httptest.NewUnstartedServer(nil)
 	ts.Config.Handler = httpHandler(server, &config.HTTP{Address: ts.Listener.Addr().String(), Path: "/mcp", Token: "placeholder"})
@@ -292,6 +416,7 @@ func TestHTTPBackpressure(t *testing.T) {
 	req := httptest.NewRequest("POST", "http://"+h.Address+h.Path, nil)
 	req.Header.Set("Authorization", "Bearer placeholder")
 	var handler http.Handler
+	var output strings.Builder
 	depth := 0
 	handler = protected(h, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		depth++
@@ -299,10 +424,10 @@ func TestHTTPBackpressure(t *testing.T) {
 			t.Fatal("limit ignored")
 		}
 		handler.ServeHTTP(w, req.Clone(t.Context()))
-	}))
+	}), &output)
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
-	if depth != maxHTTPRequests || w.Code != http.StatusTooManyRequests {
+	if depth != maxHTTPRequests || w.Code != http.StatusTooManyRequests || !strings.Contains(output.String(), "status=429") {
 		t.Fatal(depth, w.Code)
 	}
 }

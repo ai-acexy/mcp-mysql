@@ -56,6 +56,7 @@ func TestYAML(t *testing.T) {
 	}
 	cfg, err = load(`transport: http
 http:
+  host: "0.0.0.0"
   token: placeholder
   profiles: [dev]
 databases:
@@ -76,7 +77,7 @@ databases:
 		t.Fatal(err)
 	}
 	p = cfg.Profiles["dev"]
-	if cfg.HTTP == nil || len(cfg.Profiles) != 1 || p.Database != "users" || p.Allow != (Permissions{Select: true, Update: true}) || p.MaxRows != 50 || !p.TLSEnabled || p.Proxy.Password() != "example" || p.SSH.Passphrase() != "example" {
+	if cfg.HTTP == nil || cfg.HTTP.Address != "0.0.0.0:8080" || len(cfg.Profiles) != 1 || p.Database != "users" || p.Allow != (Permissions{Select: true, Update: true}) || p.MaxRows != 50 || !p.TLSEnabled || p.Proxy.Password() != "example" || p.SSH.Passphrase() != "example" {
 		t.Error("YAML advanced settings")
 	}
 	for _, value := range []string{"", "relative.yaml", path + ".missing"} {

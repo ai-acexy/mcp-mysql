@@ -598,6 +598,16 @@ With both groups present, the proxy connects to the jump host, which opens a cha
 
 ## Streamable HTTP
 
+After binding successfully, the server prints the listening IP and port to `stderr`, for example `mysql-mcp: HTTP listening on 127.0.0.1:8080`. This confirms only that the HTTP port is open. Use `list_database_profiles` to check database connectivity.
+
+When an HTTP request finishes, the server logs one line to `stderr` with the time, peer address, method, endpoint, HTTP status, duration and reason. Unmatched paths appear as `<unmatched>`. Logs omit headers, query strings, SQL, parameters and results. Behind a proxy, the peer address belongs to the proxy. A request marked `reason=mcp` reached the MCP handler. HTTP 200 can still carry a tool error. Stdio mode emits no HTTP logs.
+
+**Any non-loopback address triggers a startup warning.** Other hosts may be able to reach the service. HTTP sends the Bearer token, SQL and results in plaintext. Restrict network access and use a TLS-terminating proxy or an encrypted tunnel for remote connections. MySQL TLS only protects the database connection.
+
+The server listens on `127.0.0.1` by default. Use a local interface IP, `0.0.0.0` for all IPv4 interfaces or `"::"` for all IPv6 interfaces. Docker and reverse proxies can preserve the original `Host` even when forwarding over loopback. The server does not use `Host` for DNS rebinding protection. Path, Origin and Bearer token checks still apply.
+
+If Docker Desktop forwards requests to the host's loopback interface, keep the default bind address and set `http.port` to `13256`. Restart the server and connect from the container using `http://host.docker.internal:13256/mcp`. Use this hostname only in the client URL.
+
 ### YAML transport settings
 
 For HTTP, add this block alongside the top-level `databases` mapping.
@@ -640,7 +650,7 @@ ORDER BY TABLE_NAME
 
 Table groups still control direct data access and statements targeting one table such as `DESC orders`, `SHOW COLUMNS FROM orders`, `SHOW INDEX FROM orders` and `SHOW CREATE TABLE orders`. Each requires SELECT on that table. Table rules also apply to business tables referenced inside filters.
 
-Profiles with `SELECT` permission can inspect the following `information_schema` tables without adding a system database to the configuration. Query one table at a time. For example, pass this statement and `params: ["purchases"]` to `sql_execute`.
+Profiles with `SELECT` permission can inspect the following `information_schema` tables without adding a system database to the configuration. For example, pass this statement and `params: ["purchases"]` to `sql_execute`.
 
 ```sql
 SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
@@ -652,12 +662,28 @@ ORDER BY ORDINAL_POSITION
 | Metadata table | Required filters |
 | --- | --- |
 | `SCHEMATA` | `SCHEMA_NAME` |
-| `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
+| `TABLES`, `VIEWS`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `PARTITIONS` | `TABLE_SCHEMA` |
 | `CHECK_CONSTRAINTS` | `CONSTRAINT_SCHEMA` |
 | `KEY_COLUMN_USAGE` | `TABLE_SCHEMA`, `REFERENCED_TABLE_SCHEMA` |
 | `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_SCHEMA` |
 
-Restrict each required column with `=` or `IN` using `DATABASE()`, authorized string literals or bound `?` values. Every `OR` branch must be scoped. For non-foreign keys, `REFERENCED_TABLE_SCHEMA IS NULL` is also valid. Metadata queries exclude joins, subqueries, CTEs and unions. Follow `METADATA_SCOPE_REQUIRED` to supply missing filters. Stop on `PERMISSION_DENIED`.
+Restrict each required column with `=` or `IN` using `DATABASE()`, authorized string literals or bound `?` values. Every `OR` branch must be scoped. For non-foreign keys, `REFERENCED_TABLE_SCHEMA IS NULL` is also valid.
+
+To list visible views in the default database, use `SHOW FULL TABLES WHERE Table_type = 'VIEW'`. To find their columns, scope both sources in a join. Use distinct ASCII aliases and qualify each filter. A comparison between two schema columns alone cannot establish scope.
+
+```sql
+SELECT c.TABLE_NAME, c.COLUMN_NAME
+FROM information_schema.COLUMNS AS c
+JOIN information_schema.TABLES AS t
+  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_SCHEMA = DATABASE()
+  AND t.TABLE_TYPE = 'VIEW'
+ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
+```
+
+In subqueries, including derived tables, apply the required filters inside each `SELECT`. For a `LEFT JOIN` or `RIGHT JOIN`, use `WHERE` to scope the preserved side. Its own `ON` clause cannot filter out unmatched rows. For `METADATA_SCOPE_REQUIRED`, add the indicated filter. For `SQL_UNSUPPORTED` involving CTEs, unions or mixed metadata and business tables, split the reads into separately authorized statements. Stop on `PERMISSION_DENIED`.
+
+For view definitions, query `information_schema.VIEWS` with the same database filter. MySQL requires `SHOW VIEW`. MCP allows all columns, including `VIEW_DEFINITION` and `DEFINER`. These can reveal SQL, references to other databases and account names even with table rules. Limit the MySQL account's grants accordingly. If MySQL returns 1142, stop retrying that operation. For a read task, check whether a visible view meets the request and whether the profile permits reading it. Listing a view grants no access to its data.
 
 ## SQL and results
 
@@ -728,7 +754,7 @@ With the same environment as your MCP client, run `npx -y @acexy/mysql-mcp --che
 | A profile is missing | Check the active configuration, permissions and HTTP profile list. Reload YAML or restart after environment changes. |
 | Ping works, query fails | Check the MySQL 8.x session, `utf8mb4`, exact database spelling, object existence and MySQL grants. |
 | TLS error through SSH | Verify the database CA and `TLS_SERVER_NAME` against the MySQL certificate, independently of the SSH host key. |
-| HTTP 401 / 403 / 404 | Check the bearer token, exact Origin, then Host, port and path. |
+| HTTP 401 / 403 / 404 | Check the access log's `reason`. For 401 check the token (`auth`), for 403 check `origin`, and for 404 check the endpoint (`path`) or remove the query string (`query`). |
 
 ## Environment variables
 
@@ -750,7 +776,7 @@ Only for `transport: http`. Omit the entire group for stdio.
 | --- | --- | --- | --- |
 | `MCP_MYSQL_HTTP_TOKEN` | `http.token` | Required | Bearer token without whitespace. |
 | `MCP_MYSQL_HTTP_PROFILES` | `http.profiles` | Required | List of aliases visible to token holders. |
-| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | Numeric loopback only. Request Host must match the listener and port. |
+| `MCP_MYSQL_HTTP_HOST` | `http.host` | `127.0.0.1` | Numeric IPv4 or IPv6 bind address, including wildcards. Controls which network interfaces the server listens on. |
 | `MCP_MYSQL_HTTP_PORT` | `http.port` | `8080` | Listener port. |
 | `MCP_MYSQL_HTTP_PATH` | `http.path` | `/mcp` | Absolute endpoint path without query or fragment. |
 | `MCP_MYSQL_HTTP_ALLOWED_ORIGINS` | `http.allowedOrigins` | — | Exact origins such as `https://client.example.com`. Requests with Origin are denied by default. |
